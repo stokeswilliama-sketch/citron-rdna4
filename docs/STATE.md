@@ -122,15 +122,12 @@ production initializes accumulators with (0) and never loads into one. There is 
 compiler/toolchain blocker for native INT8 WMMA; the DP4A path was a workaround for a
 false premise.
 
-GPU execution status: the correctness harness
-(diagnostics/p8k-int8-wmma-correctness.{c,sh,comp}; shaders compile + spirv-val PASS)
-could NOT run — creating a compute pipeline crashes RADV in fresh processes even for a
-minimal trivial non-coop-mat shader (no coop-mat, empty layout, no queues, all queue
-families, direct and proc-addr symbols). This is an environment/loader issue (missing
-vkGetPhysicalDeviceQueueProperties; the capability probe without pipelines works;
-citran previously ran compute), NOT int8-specific and NOT the toolchain. Int8 GPU
-correctness is therefore NOT verified and NOT shown broken. See
-docs/evidence/p8k-int8-wmma-gpu-validation.md.
+GPU execution status (superseded by ENV01–ENV04 below): the earlier compute-pipeline
+crash was isolated to diagnostic harness defects, not a RADV or toolchain defect.
+Independent Vulkan compute smoke passed 12/12 on RADV RX 9070 and lavapipe, and
+the native INT8 cooperative-matrix primitive harness passed 9/9 cases on RX 9070
+(with the integer mismatch pass/fail gate in `diagnostics/p8k-int8-wmma-correctness.c`
+now fixed and covered by `--self-test-negative`).
 
 **PR #23 progress (2026-12-19, continued)**
 - Step 2 (production -O): PASS with `glslc -O --target-env=vulkan1.3` (the `-O`-without-target-env
@@ -171,12 +168,23 @@ the best measured FP16 prefill remains ~3.85K tok/s at 32K/4096.
   under INT8, 128K/256K behavior, memory attribution. No performance or quality
   gate is claimed for the INT8 path.
 
-**Blockers to a validated 8,000 tok/s result:** (1) a GLSL/SPIR-V toolchain that
-can express int8xint8 with int32 accumulation for native INT8 WMMA; (2) a DP4A
-kernel with a prepared INT8 weight layout (P8K-13) and reduced per-block
-reconstruction if DP4A is retained; (3) INT8 coverage of the batch-32
-segmented FFN used by 8K–16K profiles; (4) resolution of the observed output
-divergence before any production selection.
+**Gate separation and remaining blockers to a validated 8,000 tok/s result:**
+- *Primitive correctness*: CLOSED on RX 9070 (9/9 native INT8 coop-mat cases; harness
+  integer-mismatch gate fixed and host-verified with `--self-test-negative`).
+- *Production kernel correctness*: OPEN on physical GPU. `shaders/qwen4_routed_int8_coop.comp`
+  includes FIX01–FIX08, hoisted weight fragment loads, column-major activation staging with
+  16-byte-aligned strided LDS (`SW_STRIDE=48`, `SA_STRIDE=48`), and runtime hardware
+  capability enforcement (`citron_int8_coop_capable` / `Compute.int8_coop_capable?` with
+  pre-submission FP16 fallback). Host CPU reference and portable tests pass; physical RX 9070
+  execution of `diagnostics/p8k-routed-int8-equivalence.c` (16 IQ3_XXS/IQ3_S cases) is pending.
+- *Production throughput (8,000 tok/s cold 8K–16K)*: OPEN. Requires physical RX 9070
+  matched FP16 vs native INT8 benchmarking via `diagnostics/p8k-rx9070-validate.sh` (3+ cold
+  repetitions) on a model with IQ3_XXS/IQ3_S routed gate/up tensors (current local GSQ-RCO/Swift
+  variants ship IQ2_XXS gate/up and fall back to FP16 WMMA with an explicit warning), plus
+  profiling-driven optimization if throughput remains below 8,000 tok/s.
+- *Release readiness*: OPEN. FP16 remains the production default and `auto` remains conservative
+  until all correctness, throughput, decode (<=2% regression), DFlash2, 128K, and memory-recovery
+  gates pass.
 
 ## Evidence and work tracking
 

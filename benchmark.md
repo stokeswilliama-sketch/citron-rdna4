@@ -105,7 +105,7 @@ IQ2_S/IQ2_XS/IQ1_M (only blk.7 is IQ3_S), while the coop/DP4A kernels support
 only IQ3_XXS/IQ3_S gate/up, so the policy correctly declines and falls back to
 the routed WMMA — now with an explicit warning (FIX10) and a device-capability
 gate (FIX09). The 8,000 tok/s target was not met and no INT8 production
-benchmark or equivalence claim is made. See [STATE.md](STATE.md) P8K and
+benchmark or equivalence claim is made. Use `diagnostics/p8k-rx9070-validate.sh` for matched 3-repeat cold 8K/16K RX 9070 runs. See [STATE.md](docs/STATE.md) P8K and
 [docs/evidence/p8k-coop-review-459a5d5.md](docs/evidence/p8k-coop-review-459a5d5.md)
 for the full record, the mixed-precision finding and the remaining acceptance.
 

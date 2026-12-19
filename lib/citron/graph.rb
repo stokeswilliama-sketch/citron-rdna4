@@ -119,6 +119,7 @@ module Citron
         unless @prompt_kernels.empty?
           binaries = {}
           @prompt_kernels.each do |(k,formats),id|
+            k = resolve_prompt_kernel(ctx, k, formats)
             set_masks&.call(id)
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
@@ -283,6 +284,7 @@ module Citron
     def record_extra_schedules(ctx, previous, readback); end
     def attention_workspace(stride, slots) = reserve(stride*slots)
     def variant_loader(_shader) = :add_variant
+    def resolve_prompt_kernel(_ctx, shader, _formats) = shader
     def weight_layout(tensor) = tile_formats[tensor.type]&.last
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def extra_transfer_ranges = []

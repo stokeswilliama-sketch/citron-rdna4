@@ -163,6 +163,10 @@ static VALUE r_device_name(VALUE self, VALUE ctx) {
     return rb_str_new_cstr(citron_device_name(gpu(ctx)));
 }
 
+static VALUE r_int8_coop_capable(VALUE self, VALUE ctx) {
+    return citron_int8_coop_capable(gpu(ctx)) ? Qtrue : Qfalse;
+}
+
 static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
     return UINT2NUM(citron_host_table_offset(gpu(ctx)));
 }
@@ -310,6 +314,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
+    rb_define_singleton_method(mod, "int8_coop_capable?", r_int8_coop_capable, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);

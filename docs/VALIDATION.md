@@ -27,10 +27,16 @@ FIX01–FIX08 (staging bounds, per-subgroup scratch, row/column ownership,
 single-projection guard, inactive tiles, accumulator) and is built/integrated;
 FIX09 (device int8 coop-mat capability gate, `int8_capable?`) and FIX10 (explicit
 warning instead of silent fallback for unsupported explicit INT8, with a reason)
-are added and tested. Portable geometry tests (91 assertions) and the full Ruby
-suite (42 files) pass. What remains OPEN (no gate is closed or waived):
-GPU routed-kernel equivalence vs an independent CPU reference, wave32 dispatch
-verification, the 8,000 tok/s target, and server-side coop==DP4A on a model with
+are added and tested. Runtime hardware capability enforcement is wired end-to-end (`citron_int8_coop_capable`
+in `src/compute.c`, `Compute.int8_coop_capable?` in `ext/citron/compute.c`, and
+pre-submission FP16 fallback in `Graph#run` / `Qwen4#resolve_prompt_kernel`), the
+integer mismatch pass/fail gate in `diagnostics/p8k-int8-wmma-correctness.c` is fixed
+and verified with `--self-test-negative`, and `diagnostics/p8k-routed-int8-equivalence.c`
++ `diagnostics/p8k-rx9070-validate.sh` provide consolidated physical RX 9070 validation.
+Portable geometry/policy/math/layout tests and C host self-tests pass. What remains OPEN
+(no gate is closed or waived): physical RX 9070 execution of GPU routed-kernel
+equivalence vs the independent CPU reference, wave32 dispatch verification on hardware,
+the 8,000 tok/s cold 8K–16K target, and matched FP16 vs native INT8 server validation on a model with
 IQ3_XXS/IQ3_S gate/up — the available GSQ-RCO/Swift models have mixed IQ2_*
 gate/up (only blk.7 IQ3_S), so they correctly fall back (now explicitly warned).
 These are production-candidate blockers, not beta R0–R6 gate changes.

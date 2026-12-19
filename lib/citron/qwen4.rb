@@ -16,7 +16,7 @@ module Citron
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
-    attr_reader :ple_input
+    attr_reader :ple_input, :int8_dispatch_stats
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
       return 32 if tokens < 4096
@@ -43,6 +43,8 @@ module Citron
       @prefill_backbone = PrefillPolicy.kernel_choice('CITRON_RDNA4_PREFILL_BACKBONE',%w[128 64],'128').to_i
       @prefill_routed = PrefillPolicy.kernel_choice('CITRON_RDNA4_PREFILL_ROUTED',%w[64 32],'64').to_i
       @prefill_wmma = PrefillPolicy.wmma_variants(@prefill_backbone,@prefill_routed)
+      @int8_dispatch_stats = { selected: 0, fallback: 0, reasons: Hash.new(0) }
+      @int8_warned = {}
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
       @pool_score_grids = {}
@@ -170,6 +172,26 @@ module Citron
     def variant_loader(shader)
       return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_backbone_wmma64 qwen4_backbone_wmma_direct qwen4_routed_wmma qwen4_routed_wmma_k32 qwen4_routed_wmma_direct qwen4_routed_wmma_stream qwen4_routed_wmma_direct_stream qwen4_routed_int8 qwen4_routed_int8_coop tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
+    end
+
+    def resolve_prompt_kernel(ctx, shader, formats)
+      return shader unless shader == 'qwen4_routed_int8_coop'
+      capable = Compute.respond_to?(:int8_coop_capable?) ? Compute.int8_coop_capable?(ctx) : false
+      return shader if capable
+      first, second = formats || [0, 0]
+      reason = PrefillPolicy.int8_unsupported_reason(first, second, ENV, device_capable: false)
+      fallback = @prefill_wmma.fetch(:routed)
+      record_int8_fallback(first, second, reason, fallback)
+      fallback
+    end
+
+    def record_int8_fallback(first, second, reason, fallback)
+      @int8_dispatch_stats[:fallback] += 1
+      @int8_dispatch_stats[:reasons][reason] += 1
+      key = [first, second, reason, fallback]
+      return if @int8_warned[key]
+      @int8_warned[key] = true
+      warn("[int8] explicit INT8 unsupported for gate/up #{first}/#{second} (#{reason}); falling back to #{fallback}")
     end
 
     def decode_shader = 'decode_qwen4'
@@ -704,14 +726,15 @@ module Citron
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             int8_shader = PrefillPolicy.int8_routed_shader(first,second)
             if int8_shader
+              @int8_dispatch_stats[:selected] += 1
               projection = prompt_kernel(int8_shader,[first,second])
             else
-              # FIX10: explicit INT8 must not fall back silently.
-              if PrefillPolicy.prefill_math == 'int8' && ENV['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
-                warn("[int8] explicit INT8 unsupported for gate/up #{first}/#{second} " \
-                     "(#{PrefillPolicy.int8_unsupported_reason(first,second)}); falling back to routed WMMA")
+              fallback = @prefill_wmma.fetch(:routed)
+              # FIX10: explicit INT8 must never fall back silently.
+              if PrefillPolicy.prefill_math == 'int8'
+                record_int8_fallback(first, second, PrefillPolicy.int8_unsupported_reason(first,second), fallback)
               end
-              projection = prompt_kernel(@prefill_wmma.fetch(:routed),[first,second])
+              projection = prompt_kernel(fallback,[first,second])
             end
             @prompt_dispatches << [projection,encode_dispatch(args),args[9]/64,segments]
             return

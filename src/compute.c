@@ -15,7 +15,7 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32, rdna4;
+    int owns_device, profile_mode, recording_mode, wave32, rdna4, int8_coop;
     int memory_budget, memory_trace, memory_guard, host_staging;
     uint64_t memory_reserve;
     VkInstance instance;
@@ -372,6 +372,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->device = parent->device;
         c->wave32 = parent->wave32;
         c->rdna4 = parent->rdna4;
+        c->int8_coop = parent->int8_coop;
         c->memory_budget = parent->memory_budget;
         c->memory_trace = parent->memory_trace;
         c->memory_guard = parent->memory_guard;
@@ -487,13 +488,14 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         int matrix_sb16 = v11.storageBuffer16BitAccess;
         /* Preserve the upstream XTX optional-matrix feature policy. */
         int cooperative = matrix_ext && matrix.cooperativeMatrix && v12.shaderFloat16 && matrix_sb16;
+        c->int8_coop = cooperative && v12.shaderInt8 && matrix_i8 && matrix_stages && c->wave32;
         if (rdna4 && !(cooperative && v12.shaderInt8 && matrix_f16 && matrix_i8 && matrix_stages)) {
             rc = VK_ERROR_FEATURE_NOT_PRESENT;
             snprintf(device_error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                     "%s lacks cooperative matrix 16x16x16 fp16->f32 and int8->int32 on compute "
-                     "(f16=%d int8=%d sb16=%d stages=%d f16_tile=%d int8_tile=%d)",
-                     props.deviceName, v12.shaderFloat16, v12.shaderInt8, matrix_sb16, matrix_stages,
-                     matrix_f16, matrix_i8);
+                     "%.128s lacks cooperative matrix 16x16x16 fp16->f32 and int8->int32 on compute "
+                     "(f16=%d int8=%d sb16=%d sb8=%d stages=%d f16_tile=%d int8_tile=%d)",
+                     props.deviceName, v12.shaderFloat16, v12.shaderInt8, matrix_sb16,
+                     v12.storageBuffer8BitAccess, matrix_stages, matrix_f16, matrix_i8);
             goto fail;
         }
         matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
@@ -503,6 +505,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         VkPhysicalDeviceVulkan12Features v12_enabled = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             .shaderFloat16 = cooperative, .shaderInt8 = v12.shaderInt8,
+            .storageBuffer8BitAccess = v12.storageBuffer8BitAccess,
             .shaderStorageBufferArrayNonUniformIndexing = workspace_bytes != 0,
             .vulkanMemoryModel = v12.vulkanMemoryModel, .pNext = cooperative ? &matrix : NULL};
         VkPhysicalDeviceVulkan11Features v11_enabled = {
@@ -614,6 +617,7 @@ fail:
 uint32_t citron_mapped_bytes(Compute *c) { return c->mapped_bytes; }
 void *citron_mapped(Compute *c) { return c->mapped; }
 const char *citron_device_name(Compute *c) { return c->name; }
+int citron_int8_coop_capable(Compute *c) { return c ? c->int8_coop : 0; }
 
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

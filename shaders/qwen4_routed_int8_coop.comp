@@ -4,8 +4,10 @@
 // the inner product uses 16x16x16 int8 coop-mat with int32 accumulation, two
 // K16 steps per per-32 block, and blockwise FP32 scaling. Signed INT8 codes,
 // IQ3_XXS/IQ3_S only; every other format falls back to FP16 at the policy.
-// The 64x64 tile is split into 16 16x16 tiles per matrix; each subgroup owns
-// one row tile and streams the four column tiles for gate and up.
+// The 64x64 tile is split into 16 16x16 tiles per matrix; each wave32 subgroup
+// owns one 16-row tile, loads its K32 weight fragments once per block, and
+// streams active 16-job column tiles for gate and (when present) up.
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -31,9 +33,15 @@ const uint ROWS_PER_WG=64;
 const uint JOBS_PER_WG=64;
 const uint K_CHUNK=32;
 const uint TILE=16;
+// 16-byte aligned non-power-of-two LDS strides reduce bank conflicts while
+// keeping total workgroup shared memory under 32 KiB (30,720 B).
+const uint SW_STRIDE=48;
+const uint SA_STRIDE=48;
 
-shared int8_t sw[2*ROWS_PER_WG*K_CHUNK];
-shared int8_t sa[K_CHUNK*JOBS_PER_WG];
+shared int8_t sw[2*ROWS_PER_WG*SW_STRIDE];
+// Column-major activation tile: sa[pos * SA_STRIDE + k], loaded with
+// gl_CooperativeMatrixLayoutColumnMajor so staging writes are contiguous.
+shared int8_t sa[JOBS_PER_WG*SA_STRIDE];
 shared float wscale[2][ROWS_PER_WG];
 shared float ascale[JOBS_PER_WG];
 shared int tilebuf[4*TILE*TILE];
@@ -51,9 +59,10 @@ float scale_for(uint fmt,QuantBlock block) {
     return block.d*block.factors.x;
 }
 
-// Unpack one 4-int8 code word little-endian into the int8 tile.
-
-void stage_kblock(uint expert,uint kb,uint blocks) {
+// Stage one K32 block of packed signed INT8 weights and activations into LDS.
+// All 128 lanes participate in activation staging (2 lanes per job, 16 bytes
+// each); inactive slots (pos >= n) skip global reads and zero their scale/tile.
+void stage_kblock(uint expert,uint kb,uint blocks,uint n) {
     uint tid=gl_LocalInvocationIndex;
     uint row=tid%ROWS_PER_WG;
     uint matrix=tid/ROWS_PER_WG;   // 0..1 (128 lanes)
@@ -63,18 +72,30 @@ void stage_kblock(uint expert,uint kb,uint blocks) {
         uint fmt=((matrix==0 ? first_format : second_format)&255u)-32u;
         QuantBlock block;
         load_quant_block(base,fmt,tile_index,block);
-        [[unroll]] for(uint k8=0;k8<8;k8++)
+        uint wbase=(matrix*ROWS_PER_WG+row)*SW_STRIDE;
+        [[unroll]] for(uint k8=0;k8<8;k8++) {
+            uint word=block.codes[k8];
             [[unroll]] for(uint i=0;i<4;i++)
-                sw[(matrix*ROWS_PER_WG+row)*K_CHUNK + k8*4+i]=int8_t(block.codes[k8]>>(8*i));
+                sw[wbase + k8*4+i]=int8_t(word>>(8*i));
+        }
         wscale[matrix][row]=scale_for(fmt,block);
     }
-    if(tid<JOBS_PER_WG) {
-        uint token=token_for(tid);
+    uint pos=tid>>1;
+    uint half_k=tid&1u;
+    uint abase=pos*SA_STRIDE + half_k*16u;
+    if(pos<n) {
+        uint token=token_for(pos);
         uint q=p.qx+(token*blocks+kb)*10;
-        ascale[tid]=uintBitsToFloat(w[q]);
-        [[unroll]] for(uint k8=0;k8<8;k8++)
+        if(half_k==0) ascale[pos]=uintBitsToFloat(w[q]);
+        [[unroll]] for(uint k4=0;k4<4;k4++) {
+            uint word=w[q+1+half_k*4+k4];
             [[unroll]] for(uint i=0;i<4;i++)
-                sa[(k8*4+i)*JOBS_PER_WG + tid]=int8_t(w[q+1+k8]>>(8*i));
+                sa[abase + k4*4+i]=int8_t(word>>(8*i));
+        }
+    } else {
+        if(half_k==0) ascale[pos]=0.0;
+        [[unroll]] for(uint k=0;k<16;k++)
+            sa[abase + k]=int8_t(0);
     }
 }
 
@@ -103,20 +124,50 @@ void main() {
         for(uint e=0;e<8;e++) { gate_acc[ct][e]=0.0; up_acc[ct][e]=0.0; }
 
     for(uint kb=0;kb<blocks;kb++) {
-        stage_kblock(expert,kb,blocks);
+        stage_kblock(expert,kb,blocks,n);
         barrier();
 
-        for(uint mat=0;mat<matrices;mat++) {
-            for(uint ct=0;ct<columns;ct++) {
-                coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> wm;
-                coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> am;
-                coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc;
+        // Hoist weight fragment loads outside the column-tile loop so each K16
+        // weight tile is loaded once per K32 block instead of once per column.
+        coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> wg0, wg1;
+        coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> wu0, wu1;
+        uint wg_base=rt*TILE*SW_STRIDE;
+        coopMatLoad(wg0,sw,wg_base,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(wg1,sw,wg_base+TILE,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+        if(matrices>1u) {
+            uint wu_base=(ROWS_PER_WG+rt*TILE)*SW_STRIDE;
+            coopMatLoad(wu0,sw,wu_base,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(wu1,sw,wu_base+TILE,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+        }
+
+        for(uint ct=0;ct<columns;ct++) {
+            // Load activation fragments once per column tile and reuse across
+            // gate and (when present) up projections.
+            coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> am0, am1;
+            uint a_base=ct*TILE*SA_STRIDE;
+            coopMatLoad(am0,sa,a_base,SA_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(am1,sa,a_base+TILE,SA_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+
+            coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc;
+            acc=coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
+            acc=coopMatMulAdd(wg0,am0,acc);
+            acc=coopMatMulAdd(wg1,am1,acc);
+            coopMatStore(acc,tilebuf,scratch,TILE,gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for(uint e=0;e<8;e++) {
+                uint i=lane+32*e;
+                uint row=rt*TILE+i/TILE;
+                uint pos=ct*TILE+i%TILE;
+                gate_acc[ct][e]+=float(tilebuf[scratch+i])*wscale[0][row]*ascale[pos];
+            }
+            memoryBarrierShared();
+            subgroupBarrier();
+
+            if(matrices>1u) {
                 acc=coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
-                [[unroll]] for(uint k16=0;k16<2;k16++) {
-                    coopMatLoad(wm,sw,mat*ROWS_PER_WG*K_CHUNK+rt*TILE*K_CHUNK+k16*TILE,K_CHUNK,gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(am,sa,k16*TILE*JOBS_PER_WG+ct*TILE,JOBS_PER_WG,gl_CooperativeMatrixLayoutRowMajor);
-                    acc=coopMatMulAdd(wm,am,acc);
-                }
+                acc=coopMatMulAdd(wu0,am0,acc);
+                acc=coopMatMulAdd(wu1,am1,acc);
                 coopMatStore(acc,tilebuf,scratch,TILE,gl_CooperativeMatrixLayoutRowMajor);
                 memoryBarrierShared();
                 subgroupBarrier();
@@ -124,9 +175,7 @@ void main() {
                     uint i=lane+32*e;
                     uint row=rt*TILE+i/TILE;
                     uint pos=ct*TILE+i%TILE;
-                    float v=float(tilebuf[scratch+i])*wscale[mat][row]*ascale[pos];
-                    if(mat==0) gate_acc[ct][e]+=v;
-                    else up_acc[ct][e]+=v;
+                    up_acc[ct][e]+=float(tilebuf[scratch+i])*wscale[1][row]*ascale[pos];
                 }
                 memoryBarrierShared();
                 subgroupBarrier();

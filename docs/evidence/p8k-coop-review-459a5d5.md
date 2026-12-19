@@ -23,3 +23,9 @@ GPU routed-kernel equivalence vs an independent CPU reference (multiple K32
 blocks, gate/up and single projection), wave32 dispatch verification, the
 8,000 tok/s target, and ordinary/DFlash2/long-context/memory-recovery tests.
 The previous 9/9 primitive result does not establish routed-kernel correctness.
+
+Follow-up continuation updates:
+- `shaders/qwen4_routed_int8_coop.comp`: added `GL_GOOGLE_include_directive`, hoisted weight `coopMatLoad` outside the column-tile loop, reused column-major `am0`/`am1` across gate/up, skipped global activation loads for `pos >= n`, and applied 16-byte-aligned strided LDS (`SW_STRIDE=48`, `SA_STRIDE=48`; 30,720 B < 32 KiB).
+- Runtime capability enforcement: `citron_int8_coop_capable` (`src/compute.c`) + `Compute.int8_coop_capable?` (`ext/citron/compute.c`) + pre-submission FP16 fallback (`lib/citron/graph.rb`, `lib/citron/qwen4.rb`, `lib/citron/prefill_policy.rb`).
+- Fixed missing `ok = (mism==0)` integer pass/fail check and queue-family selection in `diagnostics/p8k-int8-wmma-correctness.c` (added `--self-test-negative`).
+- Added `diagnostics/p8k-routed-int8-equivalence.c` (16 GPU cases vs independent CPU quantization reference + `--self-test-cpu`) and consolidated runner `diagnostics/p8k-rx9070-validate.sh`.

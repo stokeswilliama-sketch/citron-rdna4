@@ -115,36 +115,43 @@ module Citron
       value
     end
 
-    def self.int8_routed_shader(first_format, second_format, env = ENV)
-      # Disabled by default: the DP4A build produced divergent output on the
-      # validated 32K/4096 configuration and does not cover the 16K/32 profile
-      # (qwen4_segment_prompt). See docs/STATE.md P8K section. The selection
-      # requires an explicit validation acknowledgement before use.
+    def self.int8_backend(env = ENV)
+      kernel_choice('CITRON_RDNA4_PREFILL_INT8_BACKEND', %w[coop dp4a], 'coop', env)
+    end
+
+    def self.int8_routed_shader(first_format, second_format, env = ENV, device_capable: nil)
+      # Disabled by default; 'auto' remains conservative on FP16 until
+      # production INT8 acceptance gates pass. Explicit 'int8' validates
+      # backend/capability settings eagerly and requires both hardware
+      # capability and an explicit validation acknowledgement.
       return nil unless prefill_math(env) == 'int8'
+      backend = int8_backend(env)
+      capable = int8_capable?(env, device_capable: device_capable)
       return nil unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
-      return nil unless int8_capable?(env)
+      return nil unless capable
       fmt=(first_format & 255)-32
       return nil unless INT8_ROUTED_FORMATS.include?(fmt)
       return nil if second_format!=0 && !INT8_ROUTED_FORMATS.include?((second_format & 255)-32)
-      backend = kernel_choice('CITRON_RDNA4_PREFILL_INT8_BACKEND', %w[coop dp4a], 'coop', env)
       backend=='coop' ? 'qwen4_routed_int8_coop' : 'qwen4_routed_int8'
     end
 
-    # FIX09: the engine/compute layer (src/compute.c) detects the device's
-    # cooperative-matrix int8 support and refuses RDNA4 without it. The server
-    # publishes that result here; '0' means the device lacks int8 coop-mat and
-    # the policy must not select the int8 kernel. Default '1' trusts the
-    # engine/compute.c guarantee for the validated path.
-    def self.int8_capable?(env = ENV)
-      env.fetch('CITRON_RDNA4_PREFILL_INT8_CAPABLE','1') != '0'
+    # FIX09: hardware capability enforcement. src/compute.c queries actual
+    # Vulkan device features (VK_KHR_cooperative_matrix, shaderInt8,
+    # 16x16x16 signed int8->int32 tuple on compute, and wave32) and exposes
+    # Compute.int8_coop_capable?(ctx). A manual env override cannot enable
+    # native INT8 when device_capable is false.
+    def self.int8_capable?(env = ENV, device_capable: nil)
+      flag = kernel_choice('CITRON_RDNA4_PREFILL_INT8_CAPABLE', %w[0 1], '1', env)
+      return false if device_capable == false
+      flag == '1'
     end
 
     # FIX10: return why an explicit INT8 request cannot use the int8 kernel, or
-    # nil when it can. The caller warns (never silently falls back) when this is
-    # non-nil for an explicit int8 + acknowledgement request.
-    def self.int8_unsupported_reason(first_format, second_format, env = ENV)
-      return nil if int8_routed_shader(first_format, second_format, env)
-      return 'device lacks int8 cooperative-matrix support (CITRON_RDNA4_PREFILL_INT8_CAPABLE=0)' unless int8_capable?(env)
+    # nil when it can. Callers record and warn on fallback (never silent).
+    def self.int8_unsupported_reason(first_format, second_format, env = ENV, device_capable: nil)
+      return nil if int8_routed_shader(first_format, second_format, env, device_capable: device_capable)
+      return 'device lacks native int8 cooperative-matrix support (shaderInt8 + 16x16x16 int8->int32 + wave32)' if device_capable == false
+      return 'device lacks int8 cooperative-matrix support (CITRON_RDNA4_PREFILL_INT8_CAPABLE=0)' unless int8_capable?(env, device_capable: device_capable)
       return 'missing CITRON_RDNA4_PREFILL_INT8_VALIDATED=1 acknowledgement' unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
       fmt=(first_format & 255)-32
       return "gate/up format #{first_format} (index #{fmt}) not in INT8_ROUTED_FORMATS #{INT8_ROUTED_FORMATS.inspect}" unless INT8_ROUTED_FORMATS.include?(fmt)

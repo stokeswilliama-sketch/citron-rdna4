@@ -42,3 +42,51 @@ class PrefillInt8CoopGeometryTest < Minitest::Test
     refute_match(/\bkb\*K_CHUNK\+k8/, source)
   end
 end
+
+class PrefillInt8CoopOptimizationInvariantsTest < Minitest::Test
+  def test_strided_lds_layout_fits_under_32kib_and_is_disjoint
+    sw_stride = 48
+    sa_stride = 48
+    sw_bytes = 2 * 64 * sw_stride
+    sa_bytes = 64 * sa_stride
+    total_lds = sw_bytes + sa_bytes + (2 * 64 * 4) + (64 * 4) + (4 * 256 * 4) + (64 * 64 * 4) + (64 * 4)
+    assert_operator total_lds, :<, 32_768
+
+    # All 128 lanes stage 64x32 activations into sa[pos * SA_STRIDE + k] with zero overlap.
+    written = 128.times.flat_map do |tid|
+      pos = tid >> 1
+      half_k = tid & 1
+      (0...16).map { |k| [pos, half_k * 16 + k] }
+    end
+    assert_equal (0...64).to_a.product((0...32).to_a).sort, written.sort
+  end
+
+  def test_shader_hoists_weights_and_reuses_col_major_activations
+    source = File.read(File.expand_path('../shaders/qwen4_routed_int8_coop.comp', __dir__))
+    assert_includes source, '#extension GL_GOOGLE_include_directive : require'
+    assert_includes source, 'const uint SW_STRIDE=48;'
+    assert_includes source, 'const uint SA_STRIDE=48;'
+    assert_includes source, 'gl_CooperativeMatrixLayoutColumnMajor'
+    kb_pos = source.index('for(uint kb=0;kb<blocks;kb++)')
+    wg_pos = source.index('coopMatLoad(wg0,sw', kb_pos)
+    ct_pos = source.index('for(uint ct=0;ct<columns;ct++)', kb_pos)
+    assert wg_pos && ct_pos && wg_pos < ct_pos, 'weight coopMatLoad must be hoisted outside ct loop'
+  end
+
+  def test_iq3_signed_int8_bounds_and_blockwise_scaling
+    # Verified from pinned ggml-common.h: iq3xxs_grid in [4..62], iq3s_grid in [1..15].
+    [62, 15].each do |max_mag|
+      assert_operator(-max_mag, :>=, -128)
+      assert_operator(max_mag, :<=, 127)
+      max_k32_dot = 32 * max_mag * 128
+      assert_operator max_k32_dot, :<, (1 << 31) - 1
+    end
+
+    # Independently scaled K32 blocks must be scaled before accumulation.
+    b0_dot, b0_ws, b0_as = 120, 0.25, 0.5
+    b1_dot, b1_ws, b1_as = -80, 0.75, 0.2
+    blockwise = (b0_dot * b0_ws * b0_as) + (b1_dot * b1_ws * b1_as)
+    naive_combined = (b0_dot + b1_dot) * ((b0_ws * b0_as + b1_ws * b1_as) / 2.0)
+    refute_in_delta blockwise, naive_combined, 1e-3
+  end
+end

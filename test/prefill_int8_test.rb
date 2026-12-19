@@ -76,3 +76,37 @@ class PrefillInt8Test < Minitest::Test
     assert_match(/acknowledgement/, Citron::PrefillPolicy.int8_unsupported_reason(32+18, 32+18, env))
   end
 end
+
+class PrefillInt8CapabilityEnforcementTest < Minitest::Test
+  def setup
+    @coop_env = {
+      'CITRON_RDNA4_PREFILL_MATH' => 'int8',
+      'CITRON_RDNA4_PREFILL_INT8_VALIDATED' => '1',
+      'CITRON_RDNA4_PREFILL_INT8_CAPABLE' => '1'
+    }
+  end
+
+  def test_default_int8_backend_is_coop
+    assert_equal 'qwen4_routed_int8_coop',
+      Citron::PrefillPolicy.int8_routed_shader(32 + 18, 32 + 18, @coop_env)
+  end
+
+  def test_device_capable_false_overrides_manual_env_ack
+    assert_nil Citron::PrefillPolicy.int8_routed_shader(32 + 18, 32 + 18, @coop_env, device_capable: false)
+    reason = Citron::PrefillPolicy.int8_unsupported_reason(32 + 18, 32 + 18, @coop_env, device_capable: false)
+    assert_match(/native int8 cooperative-matrix/, reason)
+  end
+
+  def test_invalid_int8_capable_flag_raises
+    assert_raises(ArgumentError) do
+      Citron::PrefillPolicy.int8_capable?({ 'CITRON_RDNA4_PREFILL_INT8_CAPABLE' => 'yes' })
+    end
+  end
+
+  def test_invalid_int8_backend_raises_eagerly_even_without_ack
+    env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8', 'CITRON_RDNA4_PREFILL_INT8_BACKEND' => 'fp8' }
+    assert_raises(ArgumentError) do
+      Citron::PrefillPolicy.int8_routed_shader(32 + 18, 32 + 18, env)
+    end
+  end
+end
