@@ -41,6 +41,11 @@ echo "Prefill batch: $batch"
 echo "GPU: $CITRON_GPU"
 echo "Port: $port"
 
+# Opt into unvalidated extended contexts (>65536) or explicit CITRON_EXPERIMENTAL=1.
+EXTRA=()
+(( context > 65536 )) && EXTRA+=(--experimental)
+[[ "${CITRON_EXPERIMENTAL:-0}" == "1" ]] && EXTRA+=(--experimental)
+
 exec "$root/bin/citron" \
     --listen "127.0.0.1:$port" \
     --model "$CITRON_MODEL" \
@@ -50,4 +55,5 @@ exec "$root/bin/citron" \
     --cache-sessions 2 \
     --cache-ram 4096 \
     --reasoning off \
-    --alias qwen4-35b-a3b-rdna4
+    --alias qwen4-35b-a3b-rdna4 \
+    "${EXTRA[@]}"
