@@ -122,11 +122,34 @@ module Citron
       # requires an explicit validation acknowledgement before use.
       return nil unless prefill_math(env) == 'int8'
       return nil unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
+      return nil unless int8_capable?(env)
       fmt=(first_format & 255)-32
       return nil unless INT8_ROUTED_FORMATS.include?(fmt)
       return nil if second_format!=0 && !INT8_ROUTED_FORMATS.include?((second_format & 255)-32)
       backend = kernel_choice('CITRON_RDNA4_PREFILL_INT8_BACKEND', %w[coop dp4a], 'coop', env)
       backend=='coop' ? 'qwen4_routed_int8_coop' : 'qwen4_routed_int8'
+    end
+
+    # FIX09: the engine/compute layer (src/compute.c) detects the device's
+    # cooperative-matrix int8 support and refuses RDNA4 without it. The server
+    # publishes that result here; '0' means the device lacks int8 coop-mat and
+    # the policy must not select the int8 kernel. Default '1' trusts the
+    # engine/compute.c guarantee for the validated path.
+    def self.int8_capable?(env = ENV)
+      env.fetch('CITRON_RDNA4_PREFILL_INT8_CAPABLE','1') != '0'
+    end
+
+    # FIX10: return why an explicit INT8 request cannot use the int8 kernel, or
+    # nil when it can. The caller warns (never silently falls back) when this is
+    # non-nil for an explicit int8 + acknowledgement request.
+    def self.int8_unsupported_reason(first_format, second_format, env = ENV)
+      return nil if int8_routed_shader(first_format, second_format, env)
+      return 'device lacks int8 cooperative-matrix support (CITRON_RDNA4_PREFILL_INT8_CAPABLE=0)' unless int8_capable?(env)
+      return 'missing CITRON_RDNA4_PREFILL_INT8_VALIDATED=1 acknowledgement' unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
+      fmt=(first_format & 255)-32
+      return "gate/up format #{first_format} (index #{fmt}) not in INT8_ROUTED_FORMATS #{INT8_ROUTED_FORMATS.inspect}" unless INT8_ROUTED_FORMATS.include?(fmt)
+      return "second format #{second_format} (index #{(second_format & 255)-32}) not in INT8_ROUTED_FORMATS" if second_format!=0 && !INT8_ROUTED_FORMATS.include?((second_format & 255)-32)
+      'unsupported INT8 backend'
     end
 
     def self.kernel_choice(key, choices, default, env = ENV)

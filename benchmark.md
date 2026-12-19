@@ -89,17 +89,25 @@ GSQ-RCO IQ3_XXS model, 32K/4096 ordinary profile, greedy, seed 42, limit 16,
 one repeat per cell (warmups 0). These are screening measurements, not a
 release gate, and the INT8 path is disabled by default.
 
+Historical screening cells (superseded by the current state below):
+
 | Path | Prefill tok/s | Decode tok/s | Note |
 |---|---|---|---|
 | FP16 WMMA (default) | 3818 / 3852 / 3854 | 120–160 | matched baseline cells |
 | INT8 DP4A (opt-in, disabled) | 2902 / 3162 / 3181 | 105–160 | 17–24% slower; divergent output |
 
-The INT8 shader uses DP4A because the pinned glslang cannot express int8xint8
-with int32 cooperative-matrix accumulation; device capability reporting
-(P8K-01A) does not imply compiler support. The 8,000 tok/s target was not met.
-The 16K/32 ordinary profile uses a different FFN kernel (`qwen4_segment_prompt`)
-and is not covered by this shader. See [STATE.md](STATE.md) P8K for the full
-record, blockers and the validation acknowledgement required to enable the path.
+Current status (2026-12-19): the native INT8 cooperative-matrix routed kernel
+(`shaders/qwen4_routed_int8_coop.comp`, per-subgroup scratch/matrix scheduling)
+is built and integrated, and validated bit-exact on the diagnostic harness
+(9/9 on RX 9070), but the production server path for the available GSQ-RCO/Swift
+models is NOT exercised as INT8: their routed FFN gate/up are mostly IQ2_XXS/
+IQ2_S/IQ2_XS/IQ1_M (only blk.7 is IQ3_S), while the coop/DP4A kernels support
+only IQ3_XXS/IQ3_S gate/up, so the policy correctly declines and falls back to
+the routed WMMA — now with an explicit warning (FIX10) and a device-capability
+gate (FIX09). The 8,000 tok/s target was not met and no INT8 production
+benchmark or equivalence claim is made. See [STATE.md](STATE.md) P8K and
+[docs/evidence/p8k-coop-review-459a5d5.md](docs/evidence/p8k-coop-review-459a5d5.md)
+for the full record, the mixed-precision finding and the remaining acceptance.
 
 ## Reproduce and inspect evidence
 

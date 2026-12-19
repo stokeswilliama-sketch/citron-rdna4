@@ -3,7 +3,7 @@ require_relative '../lib/citron/prefill_policy'
 
 class PrefillInt8Test < Minitest::Test
   def setup
-    @env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8', 'CITRON_RDNA4_PREFILL_INT8_VALIDATED' => '1' }
+    @env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8', 'CITRON_RDNA4_PREFILL_INT8_VALIDATED' => '1', 'CITRON_RDNA4_PREFILL_INT8_BACKEND' => 'dp4a' }
   end
 
   def test_default_is_fp16
@@ -51,5 +51,28 @@ class PrefillInt8Test < Minitest::Test
 
   def test_fp16_math_ignores_formats
     assert_nil Citron::PrefillPolicy.int8_routed_shader(50, 53, { 'CITRON_RDNA4_PREFILL_MATH' => 'fp16' })
+  end
+
+  # FIX09: explicit device-capability gate. '0' must refuse the int8 kernel.
+  def test_int8_capability_zero_blocks_selection
+    env = @env.merge('CITRON_RDNA4_PREFILL_INT8_CAPABLE' => '0')
+    assert_nil Citron::PrefillPolicy.int8_routed_shader(32+18, 32+18, env)
+    assert_match(/cooperative-matrix/, Citron::PrefillPolicy.int8_unsupported_reason(32+18, 32+18, env))
+  end
+
+  # FIX10: unsupported explicit INT8 reports a reason instead of silent fallback.
+  def test_int8_unsupported_reason_for_iq2_xxs_gate_up
+    reason = Citron::PrefillPolicy.int8_unsupported_reason(32+16, 32+16, @env) # IQ2_XXS, as in GSQ-RCO
+    assert reason
+    assert_match(/not in INT8_ROUTED_FORMATS/, reason)
+  end
+
+  def test_int8_unsupported_reason_nil_when_supported
+    assert_nil Citron::PrefillPolicy.int8_unsupported_reason(32+18, 32+18, @env)
+  end
+
+  def test_int8_unsupported_reason_missing_ack
+    env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8' }
+    assert_match(/acknowledgement/, Citron::PrefillPolicy.int8_unsupported_reason(32+18, 32+18, env))
   end
 end

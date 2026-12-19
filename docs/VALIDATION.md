@@ -16,6 +16,25 @@ This is the normative acceptance contract. [State](STATE.md) records what has pa
 
 A 128K ordinary smoke is historical evidence only. No XTX physical validation is required for the RX 9070-only beta. See [project scope](PROJECT.md) for performance policy.
 
+## P8K INT8 production validation status (2026-12-19)
+
+The compiler/environment investigations are closed: the toolchain claims were
+refuted (both compilers compile/validate; identical coop-mat SPIR-V), ENV01–ENV04
+passed (12/12 fresh-process smoke on RADV+lavapipe with validation; 9/9 harness
+integer/FP32 bit-exact), and no loader/driver defect was found. The native INT8
+cooperative-matrix routed shader (`shaders/qwen4_routed_int8_coop.comp`) fixes
+FIX01–FIX08 (staging bounds, per-subgroup scratch, row/column ownership,
+single-projection guard, inactive tiles, accumulator) and is built/integrated;
+FIX09 (device int8 coop-mat capability gate, `int8_capable?`) and FIX10 (explicit
+warning instead of silent fallback for unsupported explicit INT8, with a reason)
+are added and tested. Portable geometry tests (91 assertions) and the full Ruby
+suite (42 files) pass. What remains OPEN (no gate is closed or waived):
+GPU routed-kernel equivalence vs an independent CPU reference, wave32 dispatch
+verification, the 8,000 tok/s target, and server-side coop==DP4A on a model with
+IQ3_XXS/IQ3_S gate/up — the available GSQ-RCO/Swift models have mixed IQ2_*
+gate/up (only blk.7 IQ3_S), so they correctly fall back (now explicitly warned).
+These are production-candidate blockers, not beta R0–R6 gate changes.
+
 ## R2 correctness and priority
 
 Prioritize user impact over numerical equivalence. This policy applies to the ordinary beta only.

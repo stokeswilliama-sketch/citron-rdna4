@@ -246,3 +246,34 @@ divergence before any production selection.
   raising, and unsupported format nil; math/layout suites still green
   (101 + 17 assertions, 0 failures). `build/qwen4_routed_int8_coop.spv`
   passes `spirv-val`.
+  - P8K server INT8 branch root cause (2026-12-19): the segmented INT8 branch IS
+  reached (dispatch trace shows `segmented=true` with matrix-format/routed-quant
+  checks true for the main gate/up dispatch), but the GSQ-RCO-IQ3_XXS and Swift
+  variants ship mixed per-layer routed expert formats — gate/up mostly
+  IQ2_XXS/IQ2_S/IQ2_XS/IQ1_M (only blk.7 is IQ3_S across gate/up/down), with
+  down IQ3_S/IQ3_XXS/IQ2_XXS/IQ2_XS/IQ2_S — while the coop/DP4A kernels support
+  only IQ3_XXS/IQ3_S gate/up (18/21). `PrefillPolicy.int8_routed_shader` correctly
+  returns nil, so the branch falls back to the routed WMMA — correct behavior, not
+  a dispatch bug. The coop kernel remains validated by
+  `diagnostics/p8k-int8-wmma-correctness` (9/9 bit-exact on RX 9070) and is
+  built/integrated; server-side coop==DP4A equivalence needs a model with
+  IQ3_XXS/IQ3_S gate/up (not present locally) or a kernel extension to IQ2_XXS
+  (out of scope; the shader supports IQ3_XXS/IQ3_S only). Test-harness fixes: the
+  nested-`env` launcher and a malformed temporary Ruby warn (SyntaxError at
+  qwen4.rb:706) that prevented the coop server from starting are corrected; the
+  reproducible harness is `diagnostics/int8_server_validate.sh` (verified: runs,
+  corrected launcher/hard checks). FP16 path intact (~3670 prefill tok/s at 32K).
+  No release-gate verdict changed.
+- P8K runtime policy FIX09/FIX10 (2026-12-19): added `PrefillPolicy.int8_capable?`
+  (device int8 coop-mat gate; the server/engine publishes
+  `CITRON_RDNA4_PREFILL_INT8_CAPABLE` from compute.c's device detection, default
+  '1' trusts that guarantee, '0' refuses the int8 kernel) and
+  `int8_unsupported_reason`; the qwen4.rb segmented branch now warns explicitly
+  when explicit INT8 is requested but unsupported (capability/ack/format/backend)
+  instead of silently falling back to the routed WMMA (FIX10). FIX01-FIX08 remain
+  fixed in the coop shader (per-subgroup scratch, correct staging offsets,
+  matrix/column ownership, single-projection guard, inactive tiles, accumulator).
+  Tests: prefill_int8_test.rb 14 runs/20 assertions, 0 failures; full suite 42
+  files, 0 failing. The GSQ-RCO/Swift IQ2_* gate/up still decline the int8 kernel
+  and now warn explicitly; int8 on those models still needs the IQ2_* gate/up
+  kernel extension or an IQ3_XXS/IQ3_S-gate/up model.
