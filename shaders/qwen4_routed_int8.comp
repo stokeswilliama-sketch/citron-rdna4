@@ -51,14 +51,15 @@ void stage_kblock(uint expert,uint kb,uint blocks) {
     uint tid=gl_LocalInvocationIndex;
     uint row=tid%ROWS_PER_WG;
     uint matrix=tid/ROWS_PER_WG;
-    uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
-    uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
-    uint fmt=(matrix==0 ? first_format : second_format)&255u;
-    fmt-=32;
-    QuantBlock block;
-    load_quant_block(base,fmt,tile_index,block);
-    for(uint j=0;j<8;j++) codes[matrix][row][j]=block.codes[j];
-    wscale[matrix][row]=scale_for(fmt,block);
+    if(matrix==0 || second_format!=0) {
+        uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
+        uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
+        uint fmt=((matrix==0 ? first_format : second_format)&255u)-32;
+        QuantBlock block;
+        load_quant_block(base,fmt,tile_index,block);
+        for(uint j=0;j<8;j++) codes[matrix][row][j]=block.codes[j];
+        wscale[matrix][row]=scale_for(fmt,block);
+    }
     if(tid<JOBS_PER_WG) {
         uint token=token_for(tid);
         uint q=p.qx+(token*blocks+kb)*10;
@@ -74,14 +75,13 @@ void main() {
     if(n==0) return;
     uint tid=gl_LocalInvocationIndex;
     uint offset=p.order+gl_NumWorkGroups.y+(desc&0xffffffu);
-    uint expert=w[p.ids+offset];
+    uint expert=w[p.ids+w[offset]];
     uint blocks=p.cols/K_CHUNK;
     uint row0=gl_WorkGroupID.x*ROWS_PER_WG;
 
     if(tid<JOBS_PER_WG) jobs[tid]=w[offset+min(tid,n-1)];
     barrier();
 
-    uint lane=tid;
     uint lane_group=tid/8;       // 0..15 -> four rows
     uint job_group=tid%8;        // 0..7 -> eight jobs
     uint r0=lane_group*ROWS_PER_LANE;
@@ -118,6 +118,7 @@ void main() {
             [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
                 gate_acc[r][j]+=float(ia[r][j])*wscale[0][rows[r]]*ascale[pos[j]];
 
+        if(second_format!=0) {
         [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
             [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) ia[r][j]=0;
         [[unroll]] for(uint k8=0;k8<8;k8++) {
@@ -132,6 +133,7 @@ void main() {
         [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
             [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
                 up_acc[r][j]+=float(ia[r][j])*wscale[1][rows[r]]*ascale[pos[j]];
+        }
 
         barrier();
     }
@@ -154,43 +156,26 @@ void main() {
         }
     barrier();
 
-    // One task per (job position, 32-row block); every lane reads the shared
-    // tile, lanes 0..7 pack four codes per word, lane 0 writes scale/sum.
-    for(uint task=tid; task<JOBS_PER_WG*2; task+=128) {
-        uint job_pos=task%JOBS_PER_WG;
-        uint block=task/JOBS_PER_WG;
-        uint row_base=block*32;
-        if(job_pos>=n) { barrier(); continue; }
-        float m=0.0;
-        float s=0.0;
-        [[unroll]] for(uint r=0;r<32;r++) {
-            float v=hvals[row_base+r][job_pos];
-            m=max(m,abs(v));
-            s+=v;
+    // Each invocation owns one complete Q8 block; no further barriers.
+    uint job_pos=tid%JOBS_PER_WG;
+    uint row_base=(tid/JOBS_PER_WG)*32;
+    if(job_pos>=n) return;
+    float m=0.0;
+    [[unroll]] for(uint r=0;r<32;r++)
+        m=max(m,abs(hvals[row_base+r][job_pos]));
+    float scale=m/127.0;
+    uint q=p.residual+((jobs[job_pos]*p.rows+row0+row_base)/32)*10;
+    int sum=0;
+    [[unroll]] for(uint j=0;j<8;j++) {
+        uint packed=0;
+        [[unroll]] for(uint i=0;i<4;i++) {
+            float val=hvals[row_base+4*j+i][job_pos];
+            int code=scale==0.0 ? 0 : int(roundEven(val/scale));
+            sum+=code;
+            packed|=(uint(code)&255u)<<(8*i);
         }
-        float scale=m/127.0;
-        uint q=p.residual+((jobs[job_pos]*p.rows+row_base)/32)*10;
-        if(lane<8) {
-            // Production order: word w holds rows 2w, 2w+16, 2w+1, 2w+17.
-            uint idx[4];
-            idx[0]=2*lane; idx[1]=2*lane+16; idx[2]=2*lane+1; idx[3]=2*lane+17;
-            uint v=0;
-            [[unroll]] for(uint i=0;i<4;i++) {
-                float val=hvals[row_base+idx[i]][job_pos];
-                int code=scale==0.0 ? 0 : int(roundEven(val/scale));
-                v |= (uint(code)&255u)<<(8*i);
-            }
-            w[q+1+lane]=v;
-        }
-        if(lane==0) {
-            w[q]=floatBitsToUint(scale);
-            uint sum=0;
-            [[unroll]] for(uint r=0;r<32;r++) {
-                float val=hvals[row_base+r][job_pos];
-                sum+=scale==0.0 ? 0 : int(roundEven(val/scale));
-            }
-            w[q+9]=sum;
-        }
-        barrier();
+        w[q+1+j]=packed;
     }
+    w[q]=floatBitsToUint(scale);
+    w[q+9]=uint(sum);
 }

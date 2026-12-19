@@ -1,0 +1,14 @@
+#version 450
+// Minimal data-flow compute shader: one storage-buffer binding, no push
+// constants, no cooperative matrices, no INT8. Writes a deterministic
+// value per invocation so the host can verify real execution.
+layout(local_size_x = 64) in;
+
+layout(binding = 0, std430) buffer Out {
+    uint data[];
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    data[i] = i * 3u + 1u;
+}

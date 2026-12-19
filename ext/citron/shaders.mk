@@ -161,7 +161,7 @@ build/qwen4_projection_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/
 
 QWEN4_PREFILL_SHADERS = build/qwen4_sparse_qk.spv build/qwen4_sparse_value.spv build/qwen4_sparse_end.spv build/qwen4_scores_prompt.spv
 
-QWEN4_PREFILL_SHADERS += build/qwen4_routed_int8.spv build/qwen4_recurrent_pack.spv build/qwen4_mixer_down.spv build/qwen4_delta_wave.spv build/qwen4_sparse_matrix.spv build/qwen4_sparse_matrix_end.spv build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_combine_norm.spv
+QWEN4_PREFILL_SHADERS += build/qwen4_routed_int8.spv build/qwen4_routed_int8_coop.spv build/qwen4_recurrent_pack.spv build/qwen4_mixer_down.spv build/qwen4_delta_wave.spv build/qwen4_sparse_matrix.spv build/qwen4_sparse_matrix_end.spv build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_combine_norm.spv
 all: $(QWEN4_PREFILL_SHADERS)
 
 $(QWEN4_PREFILL_SHADERS): build/%.spv: shaders/%.comp | build
@@ -175,6 +175,7 @@ build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.gl
 build/qwen4_combine_norm.spv: shaders/wave_sum64.glsl
 build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
 build/qwen4_routed_int8.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
+build/qwen4_routed_int8_coop.spv: shaders/qwen4_routed_int8_coop.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
 
 all: build/qwen4_cutoff_prompt.spv
 

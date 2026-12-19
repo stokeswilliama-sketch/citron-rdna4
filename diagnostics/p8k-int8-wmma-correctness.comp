@@ -17,7 +17,7 @@
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer A { int8_t a[]; };
 layout(binding=1,std430) buffer B { int8_t b[]; };
-layout(push_constant) uniform Params { uint M; uint N; uint K; } pc;
+layout(push_constant) uniform Params { uint M; uint N; uint K; uint grid_x; } pc;
 
 #if EPIL
 layout(binding=2,std430) buffer Scale { float s[]; };
@@ -45,13 +45,14 @@ void main() {
         acc = coopMatMulAdd(x, u, acc);
     }
 #if EPIL
-    coopMatStore(acc, sc, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    uint sc_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.grid_x) * 256u;
+    coopMatStore(acc, sc, sc_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
     memoryBarrier();
     barrier();
     for (uint e = gl_LocalInvocationID.x; e < 256u; e += 64u) {
         uint r = e / 16u, cc = e % 16u;
         uint gm = m0 + r, gn = n0 + cc;
-        c[(gm*pc.N) + gn] = float(sc[e]) * s[(gm*pc.N) + gn];
+        c[(gm*pc.N) + gn] = float(sc[sc_base + e]) * s[(gm*pc.N) + gn];
     }
 #else
     coopMatStore(acc, c, m0*pc.N + n0, pc.N, gl_CooperativeMatrixLayoutRowMajor);

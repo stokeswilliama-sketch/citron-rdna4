@@ -182,4 +182,67 @@ divergence before any production selection.
 
 - [Full release ledger at the final PR #13 source tree](https://github.com/tmasabari/citron-rdna4/blob/83dea1ba76c84471843b6fde40f2bdd94b96dd19/docs/release/STATUS.md): exact fixtures, hashes, timings, source distinctions, unsuccessful runs, and limitations. Preserve the record; do not copy its chronological narrative into this file.
 - [Historical evidence index](evidence/README.md) and [benchmark comparison](../benchmark.md).
-- Post-beta research remains tracked in #6 and #8 and the residual PR #11 HTTP hardening. [#21](https://github.com/tmasabari/citron-rdna4/issues/21) records the final source-only release acceptance and publication; no raw local evidence is published.
+- Post-beta research remains tracked in #6 and #8 and the residual PR #11 HTTP hardening. [#21](https://github.com/tmasabari/citron-rdna4/issues/21) records the final source-only release acceptance and publication; no raw local evidence is added.
+
+## P0 ENV01–ENV04 — Vulkan compute smoke and harness root cause (2026-12-19)
+
+- Independent descriptor-free compute smoke passes **12/12** fresh-process runs on RADV RX 9070 and lavapipe (primary + dataflow; dataflow 4096/4096 exact), validation layer on, zero validation errors. The earlier "any compute pipeline crashes RADV" claim is not reproducible with an independent test.
+- Root cause of the Citron harness crash was in the harness, not the loader/driver: missing `VkComputePipelineCreateInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT` (SIGSEGV in `libvulkan_radeon` at `vkCreateComputePipelines`), uninitialized `VkWriteDescriptorSet` `pNext`/`dstArrayElement` (invalid descriptor updates), missing `shaderInt8`/`storageBuffer8BitAccess` device features, and an epilogue reporting bug that masked mismatches. The non-standard `vkGetPhysicalDeviceQueueProperties` declaration/dlsym was also removed; production `src/compute.c` already uses `vkGetPhysicalDeviceQueueFamilyProperties`.
+- Fixed harness: **7/7 integer (`EPIL=0`) cases bit-exact**; both `EPIL=1` float-epilogue cases remain unverified due to a separate harness defect (invalid buffer handles `0x0`/`0x2a`/`0x4` for bindings 2–4).
+- FP16 Citron inference still works: 16K/32, HTTP 200, 32 tokens, graph ready, ~119 tok/s decode, no INT8 override.
+- Evidence: `docs/evidence/p0-env01-vulkan-compute-smoke.md`; raw logs under `build/env01-20261219T1205/` (ignored). No release-gate verdict changed and no production inference code changed.
+
+## P8K PR #23 — EPIL=1 harness fix and ISA/tooling status (2026-12-19)
+
+- Fixed the EPIL=1 descriptor defect: the epilogue `VkDescriptorBufferInfo`
+  objects were block-scoped and their addresses escaped into `w[2..4]` after
+  the block closed (dangling stack pointers, exposed at -O1/-O2 as invalid
+  buffer handles `0x0`/`0x2a`/`0x4`). Moved them to function scope with
+  compound-literal assignment. Also fixed a shared-scratch race across
+  workgroups by giving each workgroup a 256-int scratch slice
+  (`grid_x` push constant). Both FP32 epilogue cases now pass bit-exact at
+  -O0, -O1 and -O2; the canonical `diagnostics/p8k-int8-wmma-correctness.sh`
+  exits 0 with 9/9 and zero descriptor errors.
+- ISA capture for the int8 coop-mat shader is blocked: ROCm `clrxdisasm`/RGA
+  and `llvm-spirv` are not installed, and the constraints forbid replacing the
+  ROCm/toolchain stack. Functional evidence remains: 9/9 bit-exact, the device
+  advertises int8 16x16x16→int32 cooperative matrices, and the SPIR-V contains
+  `OpCooperativeMatrixMulAddKHR` with `coopmat<int8_t>`/`coopmat<int>`.
+- Production routed kernel: the DP4A shader remains the opt-in int8 path. The
+  coop-mat production replacement (staged int8 tiling, per-32 scaling, fused
+  SwiGLU/Q8, dispatch integration) is not shipped unvalidated. Next slice:
+  coop-mat shader plus an equivalence harness against the DP4A shader, then
+  policy/build integration, then the 8K–16K benchmark.
+- The compiler investigation stays closed (toolchain refutation is recorded in
+  the P8K section above); no toolchain or environment change was made.
+
+## P8K PR #23 — coop-mat production shader, integration and status (2026-12-19)
+
+- Added `shaders/qwen4_routed_int8_coop.comp`: native int8 cooperative-matrix
+  routed expert FFN. Same Arena/params and Q8/SwiGLU epilogue as the DP4A
+  shader; 16x16 int8 coop-mat K16 steps (two per per-32 block), int32
+  accumulation, per-32 blockwise FP32 scaling, fused gate/up+SwiGLU, Q8
+  output, compact int8 staging, per-workgroup scratch, inactive-job guards.
+  Builds with `glslc --target-env=vulkan1.3 -O` and passes `spirv-val`.
+- ISA: `RADV_DEBUG=shaders` on the correctness harness emitted 6×
+  `v_wmma_i32_16x16x16_iu8` in the ACO output on gfx1201 (no extra toolchain).
+- Integration: `ext/citron/shaders.mk` builds `build/qwen4_routed_int8_coop.spv`;
+  `PrefillPolicy.int8_routed_shader` now selects the coop kernel by default
+  (`CITRON_RDNA4_PREFILL_INT8_BACKEND=dp4a` selects the previous DP4A kernel),
+  still gated by `CITRON_RDNA4_PREFILL_MATH=int8` and the explicit
+  `CITRON_RDNA4_PREFILL_INT8_VALIDATED=1` acknowledgement; FP16 remains default.
+- Server 32K/4096 check with `build/beta-current-fixtures/p32k.txt`: FP16,
+  coop and DP4A all produced identical 32-token greedy output at ~3670
+  prefill tok/s, and the temporary INT8 selection log was absent — the
+  segmented INT8 branch was not entered for that fixture/config. So the
+  production coop-vs-DP4A equivalence and the 8000 tok/s target are NOT
+  confirmed by this run; the measured ~3.67K tok/s is the FP16 path.
+- Remaining: a prompt/config that enters the segmented INT8 branch (or a direct
+  Arena equivalence harness coop vs DP4A vs CPU quantization reference), then
+  8K/16K cold benchmarks, functional/DFlash2/long-context/memory checks, and
+  the PR #23/VALIDATION/benchmark/P8K doc updates.
+- Policy/unit tests added (`test/prefill_int8_coop_test.rb`, 6/6 pass) covering
+  coop default, dp4a opt-in, ack gating, FP16 unaffected, invalid backend
+  raising, and unsupported format nil; math/layout suites still green
+  (101 + 17 assertions, 0 failures). `build/qwen4_routed_int8_coop.spv`
+  passes `spirv-val`.

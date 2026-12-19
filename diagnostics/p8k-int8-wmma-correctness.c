@@ -9,10 +9,6 @@
 #include <stdint.h>
 #include <dlfcn.h>
 
-// The system vulkan_core.h lacks VkPhysicalDeviceQueueProperties / its proc (stripped header).
-typedef struct VkPhysicalDeviceQueueProperties_T { uint32_t queueFlags; uint32_t queueCount; uint32_t timestampPeriod; } VkPhysicalDeviceQueueProperties;
-VkResult vkGetPhysicalDeviceQueueProperties(VkPhysicalDevice, uint32_t*, VkPhysicalDeviceQueueProperties*);
-
 static void die(const char *w){ fprintf(stderr, "FAIL: %s\n", w); exit(2); }
 static void check(VkResult r, const char *w){ if(r!=VK_SUCCESS){ fprintf(stderr,"VkResult %d: %s\n",(int)r,w); exit(2);} }
 
@@ -61,11 +57,12 @@ static Pipe build_pipe(VkDevice dev, const uint8_t *spv, size_t len, int variant
     VkShaderModuleCreateInfo smi={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=len,.pCode=(const uint32_t*)spv};
     check(vkCreateShaderModule(dev,&smi,NULL,&p.sm),"shader module");
     p.sl = make_set_layout(dev, variant);
-    VkPushConstantRange pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.offset=0,.size=3*sizeof(uint32_t)};
+    VkPushConstantRange pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.offset=0,.size=4*sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pli={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,&p.sl,.pushConstantRangeCount=1,&pc};
     check(vkCreatePipelineLayout(dev,&pli,NULL,&p.pl),"pipeline layout");
     VkComputePipelineCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     pi.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pi.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
     pi.stage.module=p.sm; pi.stage.pName="main"; pi.layout=p.pl;
     check(vkCreateComputePipelines(dev,NULL,1,&pi,NULL,&p.pipe),"compute pipeline");
     return p;
@@ -82,7 +79,7 @@ static int run_case(VkDevice dev, VkQueue queue, Pipe *p, int variant, uint32_t 
     Buf bA=buf_create(dev,nA), bB=buf_create(dev,nB);
     Buf bC=buf_create(dev, (variant==2)? nC*sizeof(float) : nC*sizeof(int32_t));
     Buf bScale={0}, bScratch={0};
-    if(variant==2){ bScale=buf_create(dev,nC*sizeof(float)); bScratch=buf_create(dev,256*sizeof(int32_t)); }
+    if(variant==2){ bScale=buf_create(dev,nC*sizeof(float)); bScratch=buf_create(dev,256u*((M/16)*(N/16))*sizeof(int32_t)); }
     int8_t *Bup=malloc(nB);
     if(variant==1){ for(uint32_t k=0;k<K;k++) for(uint32_t n=0;n<N;n++) Bup[n*K+k]=Blog[k*N+n]; }
     else memcpy(Bup,Blog,nB);
@@ -104,10 +101,16 @@ static int run_case(VkDevice dev, VkQueue queue, Pipe *p, int variant, uint32_t 
     VkDescriptorSet set; check(vkAllocateDescriptorSets(dev,&dai,&set),"alloc set");
 
     VkDescriptorBufferInfo biA={bA.buf,0,VK_WHOLE_SIZE}, biB={bB.buf,0,VK_WHOLE_SIZE}, biC={bC.buf,0,VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[8]; uint32_t nw=0;
-    #define WB(bind, bi) do{ w[nw].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].dstSet=set; w[nw].dstBinding=bind; w[nw].descriptorCount=1; w[nw].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo=&bi; nw++; }while(0)
+    VkDescriptorBufferInfo bs, bc, bq;
+    VkWriteDescriptorSet w[8] = {0}; uint32_t nw=0;
+    #define WB(bind, bi) do{ w[nw].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext=NULL; w[nw].dstSet=set; w[nw].dstBinding=bind; w[nw].dstArrayElement=0; w[nw].descriptorCount=1; w[nw].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo=&bi; nw++; }while(0)
     WB(0,biA); WB(1,biB);
-    if(variant==2){ VkDescriptorBufferInfo bs={bScale.buf,0,VK_WHOLE_SIZE}, bc={bC.buf,0,VK_WHOLE_SIZE}, bq={bScratch.buf,0,VK_WHOLE_SIZE}; WB(2,bs); WB(3,bc); WB(4,bq); }
+    if(variant==2){
+        bs=(VkDescriptorBufferInfo){.buffer=bScale.buf,.offset=0,.range=VK_WHOLE_SIZE};
+        bc=(VkDescriptorBufferInfo){.buffer=bC.buf,.offset=0,.range=VK_WHOLE_SIZE};
+        bq=(VkDescriptorBufferInfo){.buffer=bScratch.buf,.offset=0,.range=VK_WHOLE_SIZE};
+        WB(2,bs); WB(3,bc); WB(4,bq);
+    }
     else WB(2,biC);
     #undef WB
     vkUpdateDescriptorSets(dev,nw,w,0,NULL);
@@ -116,8 +119,8 @@ static int run_case(VkDevice dev, VkQueue queue, Pipe *p, int variant, uint32_t 
     check(vkBeginCommandBuffer(cb,&bi),"begin");
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,p->pipe);
     vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,p->pl,0,1,&set,0,NULL);
-    uint32_t params[3]={M,N,K};
-    vkCmdPushConstants(cb,p->pl,VK_SHADER_STAGE_COMPUTE_BIT,0,12,params);
+    uint32_t params[4]={M,N,K,(M+15u)/16u};
+    vkCmdPushConstants(cb,p->pl,VK_SHADER_STAGE_COMPUTE_BIT,0,16,params);
     vkCmdDispatch(cb, M/16u, N/16u, 1);
     check(vkEndCommandBuffer(cb),"end");
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};
@@ -134,7 +137,8 @@ static int run_case(VkDevice dev, VkQueue queue, Pipe *p, int variant, uint32_t 
         buf_read(&bC, got);
         uint32_t mism=0;
         for(size_t i=0;i<nC;i++) if(got[i]!=ref[i]) mism++;
-        printf("%-34s M=%u N=%u K=%u  [%s]  %s  (%s)\n", tag, M,N,K, edge_mode?"all-128":"random", ok?"PASS":"FAIL", mism? "mismatch":"exact");
+        ok = (mism==0);
+        printf("%-34s M=%u N=%u K=%u  [%s]  %s  (%s, %u mismatches)\n", tag, M,N,K, edge_mode?"all-128":"random", ok?"PASS":"FAIL", mism? "mismatch":"exact", mism);
         if(!ok && nC>0) printf("   first mismatch got=%g ref=%g\n", (double)got[0], (double)ref[0]);
         free(ref); free(got);
     } else {
@@ -181,17 +185,23 @@ int main(int argc, char **argv){
     if(!gpu) die("RX 9070 (0x7550) not found");
     g_pdev=gpu;
 
-    uint32_t qn=32; VkPhysicalDeviceQueueProperties qps[32];
-    VkResult (*qp)(VkPhysicalDevice,uint32_t*,VkPhysicalDeviceQueueProperties*) = (VkResult(*)(VkPhysicalDevice,uint32_t*,VkPhysicalDeviceQueueProperties*))dlsym(RTLD_DEFAULT,"vkGetPhysicalDeviceQueueProperties");
+    uint32_t qn=0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu,&qn,NULL);
+    VkQueueFamilyProperties *qfs=calloc(qn,sizeof(*qfs));
+    if(!qfs) die("oom");
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu,&qn,qfs);
     uint32_t best=0;
-    if(qp && qp(gpu,&qn,qps)==VK_SUCCESS){ best=0; for(uint32_t i=1;i<qn;i++) if((qps[i].queueFlags&VK_QUEUE_COMPUTE_BIT) && !(qps[best].queueFlags&VK_QUEUE_COMPUTE_BIT)) best=i; if(!(qps[best].queueFlags&VK_QUEUE_COMPUTE_BIT)) best=0; }
-    else { printf("note: queue props unavailable via dlsym, using queue family 0\n"); best=0; }
+    for(uint32_t i=0;i<qn;i++) if((qfs[i].queueFlags&VK_QUEUE_COMPUTE_BIT) && !(qfs[best].queueFlags&VK_QUEUE_COMPUTE_BIT)) best=i;
+    if(!(qfs[best].queueFlags&VK_QUEUE_COMPUTE_BIT)) { printf("FAIL: no compute queue family\n"); return 2; }
+    printf("using compute queue family %u (of %u)\n", best, qn);
+    free(qfs);
     float prio=1.0f;
     VkDeviceQueueCreateInfo qci={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=best,.queueCount=1,.pQueuePriorities=&prio};
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR matfeat={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,.cooperativeMatrix=VK_TRUE};
     VkPhysicalDeviceVulkan13Features v13={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,.pNext=&matfeat};
-    VkPhysicalDeviceFeatures2 f2={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&v13};
+    VkPhysicalDeviceVulkan12Features v12={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,.pNext=&v13,.shaderInt8=VK_TRUE,.storageBuffer8BitAccess=VK_TRUE};
+    VkPhysicalDeviceFeatures2 f2={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&v12};
     const char *exts[]={"VK_KHR_cooperative_matrix"};
     VkDeviceCreateInfo dci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&f2,.queueCreateInfoCount=1,&qci,.pEnabledFeatures=NULL,.enabledExtensionCount=1,.ppEnabledExtensionNames=exts};
     VkDevice dev; check(vkCreateDevice(gpu,&dci,NULL,&dev),"create device");

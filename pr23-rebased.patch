@@ -1,0 +1,227 @@
+diff --git a/docs/evidence/pr23-int8-review.md b/docs/evidence/pr23-int8-review.md
+new file mode 100644
+index 0000000..6e5542d
+--- /dev/null
++++ b/docs/evidence/pr23-int8-review.md
+@@ -0,0 +1,9 @@
++# PR 23 INT8 review
++
++Reviewed ff31b4017ddbc56886f396438d47fd2a8cf59faf. The DP4A path is experimental, not native WMMA. Existing divergence and slower throughput remain unresolved until GPU retesting.
++
++Corrections: expert lookup through job ID, single-matrix staging and accumulation guard, complete Q8 block ownership, row offset, consecutive signed byte packing, removal of divergent barriers, precision policy validation order.
++
++Portable layout tests exercise partial tiles and multiple row workgroups. These are reference tests, not GPU execution. Keep FP16 default. Do not treat the validation environment variable as capability or correctness evidence.
++
++Pending: compile and validate SPIR-V, test single and paired matrices on RX 9070, compare against independent quantized reference, verify integer dot feature enablement, benchmark matched cold prompts. Native INT8 WMMA remains the primary P8K objective; FP8 deferred.
+diff --git a/docs/evidence/pr23-remediation-status.md b/docs/evidence/pr23-remediation-status.md
+new file mode 100644
+index 0000000..f51f97a
+--- /dev/null
++++ b/docs/evidence/pr23-remediation-status.md
+@@ -0,0 +1,7 @@
++# PR 23 remediation status
++
++This record supersedes any claim in STATE.md or benchmark.md that the experimental DP4A implementation has uniform barriers or validated output. Historical measurements remain unchanged: 3181 tok/s best DP4A versus 3854 FP16, with divergent output before remediation. No post-remediation GPU result is available.
++
++Keep FP16 as default. The acknowledgement variable is an experimental opt-in, not a device capability check or validation certificate. Do not promote DP4A to auto. Native INT8 WMMA, feature enforcement, shader compiler compatibility and adaptive geometry remain open. Do not claim the P8K target has been achieved.
++
++Local acceptance: build and validate SPIR-V; exercise single and paired projections, partial expert tiles and multiple row workgroups; compare packed output and scales to independent reference; run matched cold prefill and decode, API and memory regression checks. Reject on incorrect output. Record actual INT8 dispatch coverage. Avoid further DP4A tuning unless measured results justify it.
+diff --git a/lib/citron/prefill_policy.rb b/lib/citron/prefill_policy.rb
+index c3b28e6..8f7c081 100644
+--- a/lib/citron/prefill_policy.rb
++++ b/lib/citron/prefill_policy.rb
+@@ -119,8 +119,8 @@ module Citron
+       # validated 32K/4096 configuration and does not cover the 16K/32 profile
+       # (qwen4_segment_prompt). See docs/STATE.md P8K section. The selection
+       # requires an explicit validation acknowledgement before use.
+-      return nil unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
+       return nil unless prefill_math(env) == 'int8'
++      return nil unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
+       fmt=(first_format & 255)-32
+       return nil unless INT8_ROUTED_FORMATS.include?(fmt)
+       return nil if second_format!=0 && !INT8_ROUTED_FORMATS.include?((second_format & 255)-32)
+diff --git a/shaders/qwen4_routed_int8.comp b/shaders/qwen4_routed_int8.comp
+index 4ba11bb..b1e214b 100644
+--- a/shaders/qwen4_routed_int8.comp
++++ b/shaders/qwen4_routed_int8.comp
+@@ -51,14 +51,15 @@ void stage_kblock(uint expert,uint kb,uint blocks) {
+     uint tid=gl_LocalInvocationIndex;
+     uint row=tid%ROWS_PER_WG;
+     uint matrix=tid/ROWS_PER_WG;
+-    uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
+-    uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
+-    uint fmt=(matrix==0 ? first_format : second_format)&255u;
+-    fmt-=32;
+-    QuantBlock block;
+-    load_quant_block(base,fmt,tile_index,block);
+-    for(uint j=0;j<8;j++) codes[matrix][row][j]=block.codes[j];
+-    wscale[matrix][row]=scale_for(fmt,block);
++    if(matrix==0 || second_format!=0) {
++        uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
++        uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
++        uint fmt=((matrix==0 ? first_format : second_format)&255u)-32;
++        QuantBlock block;
++        load_quant_block(base,fmt,tile_index,block);
++        for(uint j=0;j<8;j++) codes[matrix][row][j]=block.codes[j];
++        wscale[matrix][row]=scale_for(fmt,block);
++    }
+     if(tid<JOBS_PER_WG) {
+         uint token=token_for(tid);
+         uint q=p.qx+(token*blocks+kb)*10;
+@@ -74,14 +75,13 @@ void main() {
+     if(n==0) return;
+     uint tid=gl_LocalInvocationIndex;
+     uint offset=p.order+gl_NumWorkGroups.y+(desc&0xffffffu);
+-    uint expert=w[p.ids+offset];
++    uint expert=w[p.ids+w[offset]];
+     uint blocks=p.cols/K_CHUNK;
+     uint row0=gl_WorkGroupID.x*ROWS_PER_WG;
+ 
+     if(tid<JOBS_PER_WG) jobs[tid]=w[offset+min(tid,n-1)];
+     barrier();
+ 
+-    uint lane=tid;
+     uint lane_group=tid/8;       // 0..15 -> four rows
+     uint job_group=tid%8;        // 0..7 -> eight jobs
+     uint r0=lane_group*ROWS_PER_LANE;
+@@ -118,6 +118,7 @@ void main() {
+             [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
+                 gate_acc[r][j]+=float(ia[r][j])*wscale[0][rows[r]]*ascale[pos[j]];
+ 
++        if(second_format!=0) {
+         [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
+             [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) ia[r][j]=0;
+         [[unroll]] for(uint k8=0;k8<8;k8++) {
+@@ -132,6 +133,7 @@ void main() {
+         [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
+             [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
+                 up_acc[r][j]+=float(ia[r][j])*wscale[1][rows[r]]*ascale[pos[j]];
++        }
+ 
+         barrier();
+     }
+@@ -154,43 +156,26 @@ void main() {
+         }
+     barrier();
+ 
+-    // One task per (job position, 32-row block); every lane reads the shared
+-    // tile, lanes 0..7 pack four codes per word, lane 0 writes scale/sum.
+-    for(uint task=tid; task<JOBS_PER_WG*2; task+=128) {
+-        uint job_pos=task%JOBS_PER_WG;
+-        uint block=task/JOBS_PER_WG;
+-        uint row_base=block*32;
+-        if(job_pos>=n) { barrier(); continue; }
+-        float m=0.0;
+-        float s=0.0;
+-        [[unroll]] for(uint r=0;r<32;r++) {
+-            float v=hvals[row_base+r][job_pos];
+-            m=max(m,abs(v));
+-            s+=v;
+-        }
+-        float scale=m/127.0;
+-        uint q=p.residual+((jobs[job_pos]*p.rows+row_base)/32)*10;
+-        if(lane<8) {
+-            // Production order: word w holds rows 2w, 2w+16, 2w+1, 2w+17.
+-            uint idx[4];
+-            idx[0]=2*lane; idx[1]=2*lane+16; idx[2]=2*lane+1; idx[3]=2*lane+17;
+-            uint v=0;
+-            [[unroll]] for(uint i=0;i<4;i++) {
+-                float val=hvals[row_base+idx[i]][job_pos];
+-                int code=scale==0.0 ? 0 : int(roundEven(val/scale));
+-                v |= (uint(code)&255u)<<(8*i);
+-            }
+-            w[q+1+lane]=v;
++    // Each invocation owns one complete Q8 block; no further barriers.
++    uint job_pos=tid%JOBS_PER_WG;
++    uint row_base=(tid/JOBS_PER_WG)*32;
++    if(job_pos>=n) return;
++    float m=0.0;
++    [[unroll]] for(uint r=0;r<32;r++)
++        m=max(m,abs(hvals[row_base+r][job_pos]));
++    float scale=m/127.0;
++    uint q=p.residual+((jobs[job_pos]*p.rows+row0+row_base)/32)*10;
++    int sum=0;
++    [[unroll]] for(uint j=0;j<8;j++) {
++        uint packed=0;
++        [[unroll]] for(uint i=0;i<4;i++) {
++            float val=hvals[row_base+4*j+i][job_pos];
++            int code=scale==0.0 ? 0 : int(roundEven(val/scale));
++            sum+=code;
++            packed|=(uint(code)&255u)<<(8*i);
+         }
+-        if(lane==0) {
+-            w[q]=floatBitsToUint(scale);
+-            uint sum=0;
+-            [[unroll]] for(uint r=0;r<32;r++) {
+-                float val=hvals[row_base+r][job_pos];
+-                sum+=scale==0.0 ? 0 : int(roundEven(val/scale));
+-            }
+-            w[q+9]=sum;
+-        }
+-        barrier();
++        w[q+1+j]=packed;
+     }
++    w[q]=floatBitsToUint(scale);
++    w[q+9]=uint(sum);
+ }
+diff --git a/test/prefill_int8_layout_test.rb b/test/prefill_int8_layout_test.rb
+new file mode 100644
+index 0000000..2551c0c
+--- /dev/null
++++ b/test/prefill_int8_layout_test.rb
+@@ -0,0 +1,27 @@
++require 'minitest/autorun'
++class PrefillInt8LayoutTest < Minitest::Test
++  def test_output_ownership
++    [1, 15, 16, 17, 32, 63, 64].each do |n|
++      addresses = [0,64,128].flat_map do |row0|
++        (0...128).filter_map do |tid|
++          job = tid % 64
++          next if job >= n
++          base = (job * 192 + row0 + (tid / 64) * 32) / 32 * 10
++          (base...base+10).to_a
++        end.flatten
++      end
++      assert_equal n * 60, addresses.size
++      assert_equal addresses.size, addresses.uniq.size
++    end
++  end
++  def test_signed_packing
++    codes = (-16...16).to_a
++    words = codes.each_slice(4).map { |v| v.each_with_index.sum { |x,i| (x & 255) << (8*i) } }
++    assert_equal codes, words.pack('V*').unpack('c*')
++    assert_equal(-16, codes.sum)
++  end
++  def test_expert_lookup_uses_job_id
++    arena = { 12 => 7, 107 => 3, 112 => 99 }
++    assert_equal 3, arena.fetch(100 + arena.fetch(12))
++  end
++end
+diff --git a/test/prefill_int8_math_test.rb b/test/prefill_int8_math_test.rb
+new file mode 100644
+index 0000000..ed8cf63
+--- /dev/null
++++ b/test/prefill_int8_math_test.rb
+@@ -0,0 +1,22 @@
++require 'minitest/autorun'
++require_relative '../lib/citron/prefill_policy'
++class PrefillInt8MathTest < Minitest::Test
++  def test_invalid_policy_without_acknowledgement
++    assert_raises(ArgumentError) do
++      Citron::PrefillPolicy.int8_routed_shader(50, 53, {'CITRON_RDNA4_PREFILL_MATH'=>'invalid'})
++    end
++  end
++  def test_blockwise_signed_dot
++    rng = Random.new(23)
++    100.times do
++      a = Array.new(64) { rng.rand(-128..127) }
++      b = Array.new(64) { rng.rand(-128..127) }
++      scales = [0.125, 0.03125]
++      expected = a.each_index.sum { |i| a[i]*b[i]*scales[i/32] }
++      actual = 2.times.sum do |k|
++        a[k*32,32].zip(b[k*32,32]).sum { |x,y| x*y } * scales[k]
++      end
++      assert_equal expected, actual
++    end
++  end
++end

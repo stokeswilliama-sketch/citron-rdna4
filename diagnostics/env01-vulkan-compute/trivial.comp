@@ -1,0 +1,16 @@
+#version 450
+// Resource-free compute smoke shader: no descriptors, no push constants,
+// no cooperative matrices, no INT8. Exists only to exercise pipeline
+// creation + dispatch; the dataflow variant proves actual execution.
+layout(local_size_x = 64) in;
+
+shared uint scratch[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    scratch[tid] = tid * 3u + 1u;
+    barrier();
+    if (scratch[tid] == 0xFFFFFFFFu) {
+        scratch[tid] = 0u;
+    }
+}

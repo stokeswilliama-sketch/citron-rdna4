@@ -1,0 +1,178 @@
+#version 460
+// Native INT8 routed expert FFN via cooperative matrices (gfx1201 WMMA).
+// Same Arena/params and Q8/SwiGLU epilogue as the DP4A production shader, but
+// the inner product uses 16x16x16 int8 coop-mat with int32 accumulation, two
+// K16 steps per per-32 block, and blockwise FP32 scaling. Signed INT8 codes,
+// IQ3_XXS/IQ3_S only; every other format falls back to FP16 at the policy.
+// The 64x64 tile is split into 16 16x16 tiles per matrix; each subgroup owns
+// one row tile and streams the four column tiles for gate and up.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+layout(constant_id=0) const uint first_format=44;
+layout(constant_id=1) const uint second_format=44;
+layout(constant_id=2) const uint mask_private=0;
+layout(constant_id=3) const uint mask_shared=0;
+layout(constant_id=4) const uint rdna4_fragments=0;
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
+
+#include "tile_dot.glsl"
+
+const uint ROWS_PER_WG=64;
+const uint JOBS_PER_WG=64;
+const uint K_CHUNK=32;
+const uint TILE=16;
+
+shared int8_t sw[2*ROWS_PER_WG*K_CHUNK];
+shared int8_t sa[K_CHUNK*JOBS_PER_WG];
+shared float wscale[2][ROWS_PER_WG];
+shared float ascale[JOBS_PER_WG];
+shared int tilebuf[TILE*TILE];
+shared float hvals[ROWS_PER_WG][JOBS_PER_WG];
+shared uint jobs[JOBS_PER_WG];
+
+uint token_for(uint pos) {
+    uint job=jobs[pos];
+    return p.slot_input!=0 ? job : job/p.used;
+}
+
+float scale_for(uint fmt,QuantBlock block) {
+    if(fmt==G_IQ3XXS) return block.d*block.factors.x*0.5;
+    if(fmt==G_IQ3S) return block.d*block.factors.x;
+    return block.d*block.factors.x;
+}
+
+// Unpack one 4-int8 code word little-endian into the int8 tile.
+
+void stage_kblock(uint expert,uint kb,uint blocks) {
+    uint tid=gl_LocalInvocationIndex;
+    uint row=tid%ROWS_PER_WG;
+    uint matrix=tid/ROWS_PER_WG;   // 0..1 (128 lanes)
+    if(matrix==0 || second_format!=0) {
+        uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
+        uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
+        uint fmt=((matrix==0 ? first_format : second_format)&255u)-32u;
+        QuantBlock block;
+        load_quant_block(base,fmt,tile_index,block);
+        [[unroll]] for(uint k8=0;k8<8;k8++)
+            [[unroll]] for(uint i=0;i<4;i++)
+                sw[(matrix*ROWS_PER_WG+row)*K_CHUNK + kb*K_CHUNK+k8*4+i]=int8_t(block.codes[k8]>>(8*i));
+        wscale[matrix][row]=scale_for(fmt,block);
+    }
+    if(tid<JOBS_PER_WG) {
+        uint token=token_for(tid);
+        uint q=p.qx+(token*blocks+kb)*10;
+        ascale[tid]=uintBitsToFloat(w[q]);
+        [[unroll]] for(uint k8=0;k8<8;k8++)
+            [[unroll]] for(uint i=0;i<4;i++)
+                sa[(kb*K_CHUNK+k8*4+i)*JOBS_PER_WG + tid]=int8_t(w[q+1+k8]>>(8*i));
+    }
+}
+
+void main() {
+    uint desc=w[p.order+gl_WorkGroupID.y];
+    uint n=desc>>24;
+    if(n==0) return;
+    uint tid=gl_LocalInvocationIndex;
+    uint offset=p.order+gl_NumWorkGroups.y+(desc&0xffffffu);
+    uint expert=w[p.ids+w[offset]];
+    uint blocks=p.cols/K_CHUNK;
+    uint row0=gl_WorkGroupID.x*ROWS_PER_WG;
+
+    if(tid<JOBS_PER_WG) jobs[tid]=w[offset+min(tid,n-1)];
+    barrier();
+
+    uint rt=tid/32;                 // owning subgroup / row tile
+    uint lane_group=tid/8;          // 0..15 -> four rows
+    uint job_group=tid%8;           // 0..7 -> eight jobs
+    uint rib=(lane_group&3)*4;      // row offset inside this subgroup's 16-row tile
+    uint jib=(job_group&1)*8;       // column offset inside this subgroup's 16-job tile
+
+    float gate_acc[4][8];
+    float up_acc[4][8];
+    [[unroll]] for(uint r=0;r<4;r++)
+        [[unroll]] for(uint j=0;j<8;j++) { gate_acc[r][j]=0.0; up_acc[r][j]=0.0; }
+
+    for(uint kb=0;kb<blocks;kb++) {
+        stage_kblock(expert,kb,blocks);
+        barrier();
+
+        for(uint t=0;t<8;t++) {
+            uint ct=t%4;
+            uint mat=t/4;           // 0 gate, 1 up
+            coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> wm;
+            coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> am;
+            coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc;
+            acc = coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
+            [[unroll]] for(uint k16=0;k16<2;k16++) {
+                coopMatLoad(wm, sw, mat*ROWS_PER_WG*K_CHUNK + (rt*TILE)*K_CHUNK + k16*TILE, K_CHUNK,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(am, sa, (k16*TILE)*JOBS_PER_WG + ct*TILE, JOBS_PER_WG,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(wm, am, acc);
+            }
+            coopMatStore(acc, tilebuf, 0, TILE, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+            if((job_group>>1)==ct) {
+                [[unroll]] for(uint r=0;r<4;r++)
+                    [[unroll]] for(uint j=0;j<8;j++) {
+                         int v=tilebuf[(rib+r)*TILE+(jib+j)];
+                        float s=wscale[mat][rt*TILE+rib+r]*ascale[ct*TILE+jib+j];
+                        if(mat==0) gate_acc[r][j]+=float(v)*s;
+                        else up_acc[r][j]+=float(v)*s;
+                    }
+            }
+            subgroupBarrier();
+        }
+        barrier();
+    }
+
+    if(second_format==0) {
+        [[unroll]] for(uint r=0;r<4;r++) {
+            uint row=row0+lane_group*4+r;
+            [[unroll]] for(uint j=0;j<8;j++) {
+                uint pos_i=job_group*8+j;
+                if(pos_i<n) w[p.outvec+jobs[pos_i]*p.rows+row]=floatBitsToUint(gate_acc[r][j]);
+            }
+        }
+        return;
+    }
+
+    [[unroll]] for(uint r=0;r<4;r++)
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uint pos_i=job_group*8+j;
+            if(pos_i<n) hvals[lane_group*4+r][job_group*8+j]=(gate_acc[r][j]/(1.0+exp(-gate_acc[r][j])))*up_acc[r][j];
+        }
+    barrier();
+
+    uint job_pos=tid%JOBS_PER_WG;
+    uint row_base=(tid/JOBS_PER_WG)*32;
+    if(job_pos>=n) return;
+    float m=0.0;
+    [[unroll]] for(uint r=0;r<32;r++)
+        m=max(m,abs(hvals[row_base+r][job_pos]));
+    float scale=m/127.0;
+    uint q=p.residual+((jobs[job_pos]*p.rows+row0+row_base)/32)*10;
+    int sum=0;
+    [[unroll]] for(uint j=0;j<8;j++) {
+        uint packed=0;
+        [[unroll]] for(uint i=0;i<4;i++) {
+            float val=hvals[row_base+4*j+i][job_pos];
+            int code=scale==0.0 ? 0 : int(roundEven(val/scale));
+            sum+=code;
+            packed|=(uint(code)&255u)<<(8*i);
+        }
+        w[q+1+j]=packed;
+    }
+    w[q]=floatBitsToUint(scale);
+    w[q+9]=uint(sum);
+}
