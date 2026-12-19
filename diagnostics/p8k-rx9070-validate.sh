@@ -214,8 +214,10 @@ results["functional"] = {
 
 with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
     for line in lf:
-        if "[int8]" in line:
+        if "[int8]" in line
             results["int8_fallback_warnings"].append(line.strip())
+        elsif "[int8] selected" in line
+            results["int8_selected"] = results.get("int8_selected", 0) + 1
 
 with open(json_out, "w", encoding="utf-8") as out:
     json.dump(results, out, indent=2)
@@ -260,7 +262,13 @@ for key in ("8192", "16384"):
     }
 
 summary["greedy_exact_match"] = (fp16["functional"]["greedy"] == int8["functional"]["greedy"])
-summary["native_int8_executed_without_fallback"] = (len(int8["int8_fallback_warnings"]) == 0)
+selected = int8.get("int8_selected", 0)
+fallbacks = list(int8["int8_fallback_warnings"])
+if selected == 0
+    fallbacks.append("not exercised: no [int8] selected marker (INT8 kernel not confirmed; model/config fell back or the segmented branch was not reached)")
+end
+summary["fallbacks"] = fallbacks
+summary["native_int8_executed_without_fallback"] = (selected > 0 && fallbacks.empty?)
 
 with open(sys.argv[3], "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)
