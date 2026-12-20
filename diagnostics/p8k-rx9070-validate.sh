@@ -41,11 +41,15 @@ DFLASH_MODEL="${DFLASH_MODEL:-}"
 mkdir -p "$OUT_DIR"
 cd "$REPO"
 
-echo "=== [Stage 1/5] Shader build + SPIR-V validation ==="
+echo "=== [Stage 1/5] Native extension + Shader build + SPIR-V validation ==="
+if [ -n "$MODEL" ]; then
+  rake native
+  ruby -Ilib -rcitron/compute -e 'abort "ERROR: Citron::Compute.int8_coop_capable? missing after rake native" unless Citron::Compute.respond_to?(:int8_coop_capable?)'
+fi
 make -f ext/citron/shaders.mk build/qwen4_routed_int8_coop.spv build/workspace/qwen4_routed_int8_coop.spv
 spirv-val --target-env vulkan1.3 build/qwen4_routed_int8_coop.spv
 spirv-val --target-env vulkan1.3 build/workspace/qwen4_routed_int8_coop.spv
-echo "PASS: shader build and spirv-val"
+echo "PASS: native extension, shader build, and spirv-val"
 
 echo "=== [Stage 2/5] Portable Ruby tests ==="
 for t in \
@@ -64,7 +68,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror diagnostics/p8k-int8-wmma-correctness.c -
 "$OUT_DIR/p8k-int8-wmma-correctness" --self-test-negative
 bash diagnostics/p8k-int8-wmma-correctness.sh | tee "$OUT_DIR/primitive-correctness.log"
 
-echo "=== [Stage 4/5] Production routed INT8 coop-mat GPU equivalence (16/16 vs CPU reference) ==="
+echo "=== [Stage 4/5] Production routed INT8 coop-mat GPU equivalence (24/24 vs CPU reference) ==="
 gcc -std=c11 -O2 -Wall -Wextra -Werror diagnostics/p8k-routed-int8-equivalence.c -lvulkan -lm -o "$OUT_DIR/p8k-routed-int8-equivalence"
 "$OUT_DIR/p8k-routed-int8-equivalence" --self-test-cpu
 "$OUT_DIR/p8k-routed-int8-equivalence" build/qwen4_routed_int8_coop.spv | tee "$OUT_DIR/routed-equivalence.log"
@@ -98,9 +102,34 @@ start_server() {
   local batch_len="$4"
   shift 4
   local log_file="$OUT_DIR/server-${label}.log"
+  local extra_args=()
+  local env_args=(
+    CITRON_HOST_STAGING=1
+    CITRON_VRAM_GUARD_MIB=512
+    CITRON_VRAM_RESERVE_MIB=512
+  )
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      *) env_args+=("$1"); shift ;;
+    esac
+  done
+  if [ "$ctx_len" -gt 65536 ] || { [ "$batch_len" -ne 32 ] && [ "$batch_len" -ne 4096 ]; } || [ "${#extra_args[@]}" -gt 0 ]; then
+    extra_args+=(--experimental)
+  fi
 
-  env CITRON_MODEL="$MODEL" CITRON_GPU="$CITRON_GPU" "$@" \
-    "$REPO/deployment/rx9070/serve-ordinary.sh" "$ctx_len" "$batch_len" "$port" >"$log_file" 2>&1 &
+  env "${env_args[@]}" \
+    "$REPO/bin/citron" \
+      --listen "127.0.0.1:${port}" \
+      --model "$MODEL" \
+      --gpu "$CITRON_GPU" \
+      --context-size "$ctx_len" \
+      --prefill-batch "$batch_len" \
+      --cache-sessions 2 \
+      --cache-ram 4096 \
+      --reasoning off \
+      --alias qwen4-35b-a3b-rdna4 \
+      "${extra_args[@]}" >"$log_file" 2>&1 &
   SERVER_PID=$!
 
   local ok=0
@@ -130,7 +159,7 @@ run_server_suite() {
   local json_out="$OUT_DIR/results-${label}.json"
 
   python3 - "$port" "$REPS" "$json_out" "$log_file" <<'PY'
-import json, statistics, sys, urllib.request
+import json, statistics, sys, urllib.error, urllib.request
 
 port = int(sys.argv[1])
 reps = int(sys.argv[2])
@@ -144,14 +173,25 @@ def post(path, payload, timeout=600):
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"FAIL: POST {path} returned HTTP {exc.code}: {body}\n")
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                tail = lf.readlines()[-25:]
+            sys.stderr.write(f"--- tail of {log_file} ---\n" + "".join(tail))
+        except OSError:
+            pass
+        sys.exit(1)
 
 def make_cold_prompt(target_tokens, rep_idx):
     # Unique prefix per repetition prevents KV prefix reuse so prefill is genuinely cold.
     seed_block = f"RunID-{rep_idx}-{target_tokens}: "
     unit = "Vulkan RDNA4 cooperative matrix benchmark calibration sentence for cold prefill measurement. "
-    approx_chars = int(target_tokens * 3.8)
+    approx_chars = int(target_tokens * 6.2)
     body = (unit * ((approx_chars // len(unit)) + 2))[:approx_chars]
     return seed_block + body + "\nSummarize the topic in one short sentence:"
 
@@ -214,10 +254,10 @@ results["functional"] = {
 
 with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
     for line in lf:
-        if "[int8]" in line:
-            results["int8_fallback_warnings"].append(line.strip())
-        elif "[int8] selected" in line:
+        if "[int8] selected" in line:
             results["int8_selected"] = results.get("int8_selected", 0) + 1
+        elif "[int8]" in line:
+            results["int8_fallback_warnings"].append(line.strip())
 
 with open(json_out, "w", encoding="utf-8") as out:
     json.dump(results, out, indent=2)
@@ -266,6 +306,7 @@ selected = int8.get("int8_selected", 0)
 fallbacks = list(int8["int8_fallback_warnings"])
 if selected == 0:
     fallbacks.append("not exercised: no [int8] selected marker (INT8 kernel not confirmed; model/config fell back or the segmented branch was not reached)")
+summary["int8_selected_count"] = selected
 summary["fallbacks"] = fallbacks
 summary["native_int8_executed_without_fallback"] = (selected > 0 and not fallbacks)
 
@@ -278,10 +319,10 @@ PY
 if [ -n "$DFLASH_MODEL" ]; then
   echo "--- Optional DFlash2 check ---"
   start_server "dflash2" "$PORT_INT8" "$CTX" "$BATCH" \
-    CITRON_DFLASH="$DFLASH_MODEL" \
     CITRON_RDNA4_PREFILL_MATH=int8 \
     CITRON_RDNA4_PREFILL_INT8_VALIDATED=1 \
-    CITRON_RDNA4_PREFILL_INT8_BACKEND=coop
+    CITRON_RDNA4_PREFILL_INT8_BACKEND=coop \
+    -- --draft "$DFLASH_MODEL"
   curl -sf "http://127.0.0.1:${PORT_INT8}/v1/completions" \
     -H "Content-Type: application/json" \
     -d '{"prompt":"Explain Vulkan subgroups briefly:","max_tokens":32,"temperature":0,"seed":42}' \
@@ -311,13 +352,25 @@ fi
 
 if [ "$RUN_OOM" = "1" ]; then
   echo "--- Optional VRAM guard / OOM rejection + fresh-process recovery check ---"
-  if env CITRON_MODEL="$MODEL" CITRON_GPU="$CITRON_GPU" CITRON_VRAM_GUARD_MIB=1 \
-      "$REPO/deployment/rx9070/serve-ordinary.sh" "$CTX" "$BATCH" "$PORT_INT8" >"$OUT_DIR/oom-reject.log" 2>&1; then
-    echo "FAIL: expected CITRON_VRAM_GUARD_MIB=1 to reject startup" >&2
+  start_server "oom-reject" "$PORT_INT8" "$CTX" "$BATCH" \
+    CITRON_VRAM_GUARD_MIB=16384 \
+    CITRON_RDNA4_PREFILL_MATH=fp16
+  http_code=$(curl -s -o "$OUT_DIR/oom-reject.json" -w "%{http_code}" \
+    "http://127.0.0.1:${PORT_INT8}/v1/completions" \
+    -H "Content-Type: application/json" \
+    -d '{"prompt":"VRAM guard test","max_tokens":4,"temperature":0}')
+  cleanup_server
+  if [ "$http_code" -ne 500 ] || ! grep -q "MemoryGuardError" "$OUT_DIR/server-oom-reject.log"; then
+    echo "FAIL: expected HTTP 500 MemoryGuardError with CITRON_VRAM_GUARD_MIB=16384 (got HTTP $http_code)" >&2
+    tail -n 20 "$OUT_DIR/server-oom-reject.log" >&2 || true
     exit 1
   fi
-  echo "PASS: VRAM guard rejected undersized budget; verifying fresh-process recovery..."
+  echo "PASS: VRAM guard cleanly rejected oversized reserve (HTTP 500 MemoryGuardError); verifying fresh-process recovery..."
   start_server "oom-recover" "$PORT_INT8" "$CTX" "$BATCH" CITRON_RDNA4_PREFILL_MATH=fp16
+  curl -sf "http://127.0.0.1:${PORT_INT8}/v1/completions" \
+    -H "Content-Type: application/json" \
+    -d '{"prompt":"Recovery check: 2 + 2 =","max_tokens":8,"temperature":0,"seed":42}' \
+    >"$OUT_DIR/oom-recover.json"
   cleanup_server
   echo "PASS: fresh-process recovery succeeded"
 fi

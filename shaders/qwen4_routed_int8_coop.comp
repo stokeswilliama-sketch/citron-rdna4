@@ -1,12 +1,13 @@
 #version 460
 // Native INT8 routed expert FFN via cooperative matrices (gfx1201 WMMA).
-// Same Arena/params and Q8/SwiGLU epilogue as the DP4A production shader, but
-// the inner product uses 16x16x16 int8 coop-mat with int32 accumulation, two
-// K16 steps per per-32 block, and blockwise FP32 scaling. Signed INT8 codes,
-// IQ3_XXS/IQ3_S only; every other format falls back to FP16 at the policy.
-// The 64x64 tile is split into 16 16x16 tiles per matrix; each wave32 subgroup
-// owns one 16-row tile, loads its K32 weight fragments once per block, and
-// streams active 16-job column tiles for gate and (when present) up.
+// Uses the same 64x64 K64-blocked workgroup layout, shared uint staging,
+// direct register-fragment scaling (zero coopMatStore / tilebuf / hvals LDS),
+// and register-only SwiGLU+Q8 epilogue as qwen4_routed_wmma.comp.
+//
+// Supported compact formats (all exact in signed int8 with zero clipping):
+//   - Single K32 scale: IQ2_XXS, IQ3_XXS, IQ3_S
+//   - Split K16 half-scales (compile-time specialized): IQ2_XS, IQ2_S
+// Every other format falls back to FP16 at the policy layer.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -24,200 +25,185 @@ layout(constant_id=0) const uint first_format=44;
 layout(constant_id=1) const uint second_format=44;
 layout(constant_id=2) const uint mask_private=0;
 layout(constant_id=3) const uint mask_shared=0;
-layout(constant_id=4) const uint rdna4_fragments=0;
 layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
 
 #include "tile_dot.glsl"
+#include "qwen4_fragments.glsl"
 
-const uint ROWS_PER_WG=64;
-const uint JOBS_PER_WG=64;
-const uint K_CHUNK=32;
-const uint TILE=16;
-// 16-byte aligned non-power-of-two LDS strides reduce bank conflicts while
-// keeping total workgroup shared memory under 32 KiB (30,720 B).
-const uint SW_STRIDE=48;
-const uint SA_STRIDE=48;
+#define MAT_I8(U) coopmat<int8_t,gl_ScopeSubgroup,16,16,U>
+#define MAT_I32   coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
 
-shared int8_t sw[2*ROWS_PER_WG*SW_STRIDE];
-// Column-major activation tile: sa[pos * SA_STRIDE + k], loaded with
-// gl_CooperativeMatrixLayoutColumnMajor so staging writes are contiguous.
-shared int8_t sa[JOBS_PER_WG*SA_STRIDE];
-shared float wscale[2][ROWS_PER_WG];
-shared float ascale[JOBS_PER_WG];
-shared int tilebuf[4*TILE*TILE];
-shared float hvals[ROWS_PER_WG][JOBS_PER_WG];
-shared uint jobs[JOBS_PER_WG];
+const uint K_BLOCKS=2;
+// 16 uints (64 int8 values) per row/job; stride 20 uints (80 bytes) is
+// 16-byte aligned and avoids 32-bank LDS conflicts. Total LDS = 18,176 B.
+const uint LDS_STRIDE=20;
 
-uint token_for(uint pos) {
-    uint job=jobs[pos];
-    return p.slot_input!=0 ? job : job/p.used;
+shared uint activations[64*LDS_STRIDE];
+shared uint gate[64*LDS_STRIDE];
+shared uint up[64*LDS_STRIDE];
+shared vec2 wscale_g[K_BLOCKS][64];
+shared vec2 wscale_u[K_BLOCKS][64];
+shared float ascale[K_BLOCKS][64];
+shared uint jobs[64];
+
+bool split_k16_scale(uint fmt) {
+    return fmt==G_IQ2XS || fmt==G_IQ2S;
 }
 
-float scale_for(uint fmt,QuantBlock block) {
-    if(fmt==G_IQ3XXS) return block.d*block.factors.x*0.5;
-    if(fmt==G_IQ3S) return block.d*block.factors.x;
-    return block.d*block.factors.x;
-}
-
-// Stage one K32 block of packed signed INT8 weights and activations into LDS.
-// All 128 lanes participate in activation staging (2 lanes per job, 16 bytes
-// each); inactive slots (pos >= n) skip global reads and zero their scale/tile.
-void stage_kblock(uint expert,uint kb,uint blocks,uint n) {
-    uint tid=gl_LocalInvocationIndex;
-    uint row=tid%ROWS_PER_WG;
-    uint matrix=tid/ROWS_PER_WG;   // 0..1 (128 lanes)
-    if(matrix==0 || second_format!=0) {
-        uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
-        uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
-        uint fmt=((matrix==0 ? first_format : second_format)&255u)-32u;
-        QuantBlock block;
-        load_quant_block(base,fmt,tile_index,block);
-        uint wbase=(matrix*ROWS_PER_WG+row)*SW_STRIDE;
-        [[unroll]] for(uint k8=0;k8<8;k8++) {
-            uint word=block.codes[k8];
-            [[unroll]] for(uint i=0;i<4;i++)
-                sw[wbase + k8*4+i]=int8_t(word>>(8*i));
-        }
-        wscale[matrix][row]=scale_for(fmt,block);
-    }
-    uint pos=tid>>1;
-    uint half_k=tid&1u;
-    uint abase=pos*SA_STRIDE + half_k*16u;
-    if(pos<n) {
-        uint token=token_for(pos);
-        uint q=p.qx+(token*blocks+kb)*10;
-        if(half_k==0) ascale[pos]=uintBitsToFloat(w[q]);
-        [[unroll]] for(uint k4=0;k4<4;k4++) {
-            uint word=w[q+1+half_k*4+k4];
-            [[unroll]] for(uint i=0;i<4;i++)
-                sa[abase + k4*4+i]=int8_t(word>>(8*i));
-        }
-    } else {
-        if(half_k==0) ascale[pos]=0.0;
-        [[unroll]] for(uint k=0;k<16;k++)
-            sa[abase + k]=int8_t(0);
-    }
+vec2 scale_pair_for(uint fmt,QuantBlock block) {
+    if(fmt==G_IQ3XXS) return vec2(block.d*block.factors.x*0.5);
+    if(fmt==G_IQ3S) return vec2(block.d*block.factors.x);
+    if(fmt==G_IQ2XXS) return vec2(block.d*0.25*block.factors.x);
+    if(fmt==G_IQ2XS || fmt==G_IQ2S) return block.d*0.25*block.factors;
+    return vec2(block.d*block.factors.x);
 }
 
 void main() {
-    uint desc=w[p.order+gl_WorkGroupID.y];
-    uint n=desc>>24;
+    uint desc=w[p.order+gl_WorkGroupID.y],n=desc>>24;
     if(n==0) return;
-    uint tid=gl_LocalInvocationIndex;
+    uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
     uint offset=p.order+gl_NumWorkGroups.y+(desc&0xffffffu);
     uint expert=w[p.ids+w[offset]];
-    uint blocks=p.cols/K_CHUNK;
-    uint row0=gl_WorkGroupID.x*ROWS_PER_WG;
+    uint first=p.a+expert*p.first_stride,second=p.b+expert*p.second_stride;
+    uint row0=gl_WorkGroupID.x*64u,blocks=p.cols/32u;
+    uint fmt0=(first_format&255u)-32u;
+    uint fmt1=second_format==0u ? 0u : ((second_format&255u)-32u);
+    bool split0=split_k16_scale(fmt0);
+    bool split1=split_k16_scale(fmt1);
 
-    if(tid<JOBS_PER_WG) jobs[tid]=w[offset+min(tid,n-1)];
+    uint r=tid>>1;
+    uint half_blk=tid&1u;
+    if(tid<64u) jobs[tid]=w[offset+min(tid,n-1u)];
     barrier();
 
-    // Four wave32 subgroups, each owning 16 rows and all active columns.
-    uint rt=gl_SubgroupID;
-    uint lane=gl_SubgroupInvocationID;
-    uint scratch=rt*TILE*TILE;
-    uint columns=(n+TILE-1)/TILE;
-    uint matrices=second_format==0 ? 1u : 2u;
-    float gate_acc[4][8];
-    float up_acc[4][8];
-    for(uint ct=0;ct<columns;ct++)
-        for(uint e=0;e<8;e++) { gate_acc[ct][e]=0.0; up_acc[ct][e]=0.0; }
+    uint token=p.slot_input!=0u ? jobs[r] : jobs[r]/p.used;
+    uint panels=(n+15u)/16u;
+    uint at=r*LDS_STRIDE+half_blk*8u;
 
-    for(uint kb=0;kb<blocks;kb++) {
-        stage_kblock(expert,kb,blocks,n);
+    float acc[4][8];
+    float aux[4][8];
+    [[unroll]] for(uint t=0u;t<4u;t++) [[unroll]] for(uint e=0u;e<8u;e++) {
+        acc[t][e]=0.0;
+        aux[t][e]=0.0;
+    }
+
+    for(uint k=0u;k<blocks;k+=K_BLOCKS) {
+        uint kb=k+half_blk;
+        if(kb<blocks) {
+            uint block_idx=(row0+r)*blocks+kb;
+            QuantBlock qa;
+            load_quant_block(first,fmt0,block_idx,qa);
+            [[unroll]] for(uint k8=0u;k8<8u;k8++)
+                gate[at+k8]=qa.codes[k8];
+            wscale_g[half_blk][r]=scale_pair_for(fmt0,qa);
+
+            if(second_format!=0u) {
+                QuantBlock qb;
+                load_quant_block(second,fmt1,block_idx,qb);
+                [[unroll]] for(uint k8=0u;k8<8u;k8++)
+                    up[at+k8]=qb.codes[k8];
+                wscale_u[half_blk][r]=scale_pair_for(fmt1,qb);
+            }
+
+            if(r<n) {
+                uint q=p.qx+(token*blocks+kb)*10u;
+                ascale[half_blk][r]=uintBitsToFloat(w[q]);
+                [[unroll]] for(uint k8=0u;k8<8u;k8++)
+                    activations[at+k8]=w[q+1u+k8];
+            } else {
+                ascale[half_blk][r]=0.0;
+                [[unroll]] for(uint k8=0u;k8<8u;k8++)
+                    activations[at+k8]=0u;
+            }
+        }
         barrier();
 
-        // Hoist weight fragment loads outside the column-tile loop so each K16
-        // weight tile is loaded once per K32 block instead of once per column.
-        coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> wg0, wg1;
-        coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> wu0, wu1;
-        uint wg_base=rt*TILE*SW_STRIDE;
-        coopMatLoad(wg0,sw,wg_base,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(wg1,sw,wg_base+TILE,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-        if(matrices>1u) {
-            uint wu_base=(ROWS_PER_WG+rt*TILE)*SW_STRIDE;
-            coopMatLoad(wu0,sw,wu_base,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(wu1,sw,wu_base+TILE,SW_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-        }
-
-        for(uint ct=0;ct<columns;ct++) {
-            // Load activation fragments once per column tile and reuse across
-            // gate and (when present) up projections.
-            coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> am0, am1;
-            uint a_base=ct*TILE*SA_STRIDE;
-            coopMatLoad(am0,sa,a_base,SA_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(am1,sa,a_base+TILE,SA_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
-
-            coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc;
-            acc=coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
-            acc=coopMatMulAdd(wg0,am0,acc);
-            acc=coopMatMulAdd(wg1,am1,acc);
-            coopMatStore(acc,tilebuf,scratch,TILE,gl_CooperativeMatrixLayoutRowMajor);
-            memoryBarrierShared();
-            subgroupBarrier();
-            [[unroll]] for(uint e=0;e<8;e++) {
-                uint i=lane+32*e;
-                uint row=rt*TILE+i/TILE;
-                uint pos=ct*TILE+i%TILE;
-                gate_acc[ct][e]+=float(tilebuf[scratch+i])*wscale[0][row]*ascale[pos];
-            }
-            memoryBarrierShared();
-            subgroupBarrier();
-
-            if(matrices>1u) {
-                acc=coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
-                acc=coopMatMulAdd(wu0,am0,acc);
-                acc=coopMatMulAdd(wu1,am1,acc);
-                coopMatStore(acc,tilebuf,scratch,TILE,gl_CooperativeMatrixLayoutRowMajor);
-                memoryBarrierShared();
-                subgroupBarrier();
-                [[unroll]] for(uint e=0;e<8;e++) {
-                    uint i=lane+32*e;
-                    uint row=rt*TILE+i/TILE;
-                    uint pos=ct*TILE+i%TILE;
-                    up_acc[ct][e]+=float(tilebuf[scratch+i])*wscale[1][row]*ascale[pos];
+        [[unroll]] for(uint hb=0u;hb<K_BLOCKS;hb++) if(k+hb<blocks) {
+            uint k_off=hb*8u;
+            MAT_I8(gl_MatrixUseB) b0[2],b1[2],u0[2],u1[2];
+            vec2 wg_s[2],wu_s[2];
+            [[unroll]] for(uint j=0u;j<2u;j++) {
+                uint row_col=(wave%2u)*32u+j*16u+(lane%16u);
+                uint w_off=((wave%2u)*32u+j*16u)*LDS_STRIDE+k_off;
+                coopMatLoad(b0[j],gate,w_off,LDS_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1[j],gate,w_off+4u,LDS_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                wg_s[j]=wscale_g[hb][row_col];
+                if(second_format!=0u) {
+                    coopMatLoad(u0[j],up,w_off,LDS_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(u1[j],up,w_off+4u,LDS_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                    wu_s[j]=wscale_u[hb][row_col];
                 }
-                memoryBarrierShared();
-                subgroupBarrier();
+            }
+
+            [[unroll]] for(uint i=0u;i<2u;i++) if((wave/2u)*2u+i<panels) {
+                uint a_off=((wave/2u)*32u+i*16u)*LDS_STRIDE+k_off;
+                MAT_I8(gl_MatrixUseA) x0,x1;
+                coopMatLoad(x0,activations,a_off,LDS_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(x1,activations,a_off+4u,LDS_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+
+                float as_e[8];
+                [[unroll]] for(uint e=0u;e<8u;e++) {
+                    uint t=(wave/2u)*32u+i*16u+fragment_row(lane,e);
+                    as_e[e]=ascale[hb][t];
+                }
+
+                [[unroll]] for(uint j=0u;j<2u;j++) {
+                    if(split0) {
+                        MAT_I32 c0=MAT_I32(0),c1=MAT_I32(0);
+                        c0=coopMatMulAdd(x0,b0[j],c0);
+                        c1=coopMatMulAdd(x1,b1[j],c1);
+                        [[unroll]] for(uint e=0u;e<8u;e++)
+                            acc[i*2u+j][e]+=(float(c0[e])*wg_s[j].x+float(c1[e])*wg_s[j].y)*as_e[e];
+                    } else {
+                        MAT_I32 c0=MAT_I32(0);
+                        c0=coopMatMulAdd(x0,b0[j],c0);
+                        c0=coopMatMulAdd(x1,b1[j],c0);
+                        [[unroll]] for(uint e=0u;e<8u;e++)
+                            acc[i*2u+j][e]+=float(c0[e])*(wg_s[j].x*as_e[e]);
+                    }
+                    if(second_format!=0u) {
+                        if(split1) {
+                            MAT_I32 c0=MAT_I32(0),c1=MAT_I32(0);
+                            c0=coopMatMulAdd(x0,u0[j],c0);
+                            c1=coopMatMulAdd(x1,u1[j],c1);
+                            [[unroll]] for(uint e=0u;e<8u;e++)
+                                aux[i*2u+j][e]+=(float(c0[e])*wu_s[j].x+float(c1[e])*wu_s[j].y)*as_e[e];
+                        } else {
+                            MAT_I32 c0=MAT_I32(0);
+                            c0=coopMatMulAdd(x0,u0[j],c0);
+                            c0=coopMatMulAdd(x1,u1[j],c0);
+                            [[unroll]] for(uint e=0u;e<8u;e++)
+                                aux[i*2u+j][e]+=float(c0[e])*(wu_s[j].x*as_e[e]);
+                        }
+                    }
+                }
             }
         }
         barrier();
     }
 
-    for(uint ct=0;ct<columns;ct++) {
-        [[unroll]] for(uint e=0;e<8;e++) {
-            uint i=lane+32*e;
-            uint row=rt*TILE+i/TILE;
-            uint pos=ct*TILE+i%TILE;
-            if(pos<n) {
-                float g=gate_acc[ct][e];
-                if(second_format==0) w[p.outvec+jobs[pos]*p.rows+row0+row]=floatBitsToUint(g);
-                else hvals[row][pos]=(g/(1.0+exp(-g)))*up_acc[ct][e];
+    // Adjacent lanes own adjacent output channels. Each 16-lane group holds
+    // a complete 32-channel Q8 block for one routed job (zero hvals LDS).
+    [[unroll]] for(uint i=0u;i<2u;i++) [[unroll]] for(uint e=0u;e<8u;e++) {
+        uint t=(wave/2u)*32u+i*16u+fragment_row(lane,e);
+        uint row=row0+(wave%2u)*32u+(lane%16u);
+        uint job=jobs[min(t,n-1u)];
+        if(second_format==0u) {
+            if(t<n) {
+                w[p.outvec+job*p.rows+row]=floatBitsToUint(acc[i*2u][e]);
+                w[p.outvec+job*p.rows+row+16u]=floatBitsToUint(acc[i*2u+1u][e]);
             }
+        } else {
+            vec2 g=vec2(acc[2u*i][e],acc[2u*i+1u][e]);
+            vec2 h=(g/(1.0+exp(-g)))*vec2(aux[2u*i][e],aux[2u*i+1u][e]);
+            float scale=subgroupClusteredMax(max(abs(h.x),abs(h.y)),16)/127.0;
+            ivec2 quant=scale==0.0 ? ivec2(0) : ivec2(roundEven(h/scale));
+            int sum=subgroupClusteredAdd(quant.x+quant.y,16);
+            uvec2 v=uvec2(quant)&255u;
+            uvec2 pack=v|(subgroupShuffleXor(v,1)<<8)|(subgroupShuffleXor(v,2)<<16)|(subgroupShuffleXor(v,3)<<24);
+            uint q=p.residual+((job*p.rows+row)/32u)*10u;
+            if(t<n && lane%4u==0u) { w[q+1u+(lane%16u)/4u]=pack.x; w[q+5u+(lane%16u)/4u]=pack.y; }
+            if(t<n && lane%16u==0u) { w[q]=floatBitsToUint(scale); w[q+9u]=uint(sum); }
         }
     }
-    if(second_format==0) return;
-    barrier();
-
-    uint job_pos=tid%JOBS_PER_WG;
-    uint row_base=(tid/JOBS_PER_WG)*32;
-    if(job_pos>=n) return;
-    float m=0.0;
-    [[unroll]] for(uint r=0;r<32;r++)
-        m=max(m,abs(hvals[row_base+r][job_pos]));
-    float scale=m/127.0;
-    uint q=p.residual+((jobs[job_pos]*p.rows+row0+row_base)/32)*10;
-    int sum=0;
-    [[unroll]] for(uint j=0;j<8;j++) {
-        uint packed=0;
-        [[unroll]] for(uint i=0;i<4;i++) {
-            float val=hvals[row_base+4*j+i][job_pos];
-            int code=scale==0.0 ? 0 : int(roundEven(val/scale));
-            sum+=code;
-            packed|=(uint(code)&255u)<<(8*i);
-        }
-        w[q+1+j]=packed;
-    }
-    w[q]=floatBitsToUint(scale);
-    w[q+9]=uint(sum);
 }

@@ -727,7 +727,11 @@ module Citron
             int8_shader = PrefillPolicy.int8_routed_shader(first,second)
             if int8_shader
               @int8_dispatch_stats[:selected] += 1
-              warn("[int8] selected=#{int8_shader}") unless ENV["CITRON_INT8_NO_SELECT_LOG"]
+              sel_key = [:selected, int8_shader, first, second]
+              unless @int8_warned[sel_key] || ENV['CITRON_INT8_NO_SELECT_LOG']
+                @int8_warned[sel_key] = true
+                warn("[int8] selected=#{int8_shader} formats=#{first}/#{second}")
+              end
               projection = prompt_kernel(int8_shader,[first,second])
             else
               fallback = @prefill_wmma.fetch(:routed)

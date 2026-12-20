@@ -175,7 +175,7 @@ build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.gl
 build/qwen4_combine_norm.spv: shaders/wave_sum64.glsl
 build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
 build/qwen4_routed_int8.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
-build/qwen4_routed_int8_coop.spv: shaders/qwen4_routed_int8_coop.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
+build/qwen4_routed_int8_coop.spv: shaders/qwen4_routed_int8_coop.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/qwen4_fragments.glsl
 
 all: build/qwen4_cutoff_prompt.spv
 

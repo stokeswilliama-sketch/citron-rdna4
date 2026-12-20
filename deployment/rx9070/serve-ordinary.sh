@@ -43,8 +43,9 @@ echo "Port: $port"
 
 # Opt into unvalidated extended contexts (>65536) or explicit CITRON_EXPERIMENTAL=1.
 EXTRA=()
-(( context > 65536 )) && EXTRA+=(--experimental)
-[[ "${CITRON_EXPERIMENTAL:-0}" == "1" ]] && EXTRA+=(--experimental)
+if (( context > 65536 )) || [[ "${CITRON_EXPERIMENTAL:-0}" == "1" ]]; then
+    EXTRA+=(--experimental)
+fi
 
 exec "$root/bin/citron" \
     --listen "127.0.0.1:$port" \

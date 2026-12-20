@@ -1,6 +1,7 @@
 // p8k-routed-int8-equivalence.c — Production routed INT8 coop-mat GPU equivalence harness.
-// Dispatches build/qwen4_routed_int8_coop.spv (wave32) on packed IQ3_XXS and IQ3_S blocks
-// and validates against an independent CPU quantization reference (not DP4A) across:
+// Dispatches build/qwen4_routed_int8_coop.spv (wave32) on packed GSQ-RCO/Swift IQ2/IQ3 blocks
+// (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) and validates against an independent CPU
+// quantization reference (not DP4A) across:
 //   - Single-matrix FP32 projection (second_format = 0)
 //   - Paired gate/up + SwiGLU + Q8 projection (second_format = first_format)
 //   - Active job counts covering partial and full 16-job tiles (1,15,16,17,31,32,33,63,64)
@@ -18,13 +19,22 @@
 #include <string.h>
 
 enum {
+    G_IQ2XXS = 16u,
+    G_IQ2XS  = 17u,
     G_IQ3XXS = 18u,
     G_IQ3S   = 21u,
+    G_IQ2S   = 22u,
+    FMT_IQ2XXS = 32u + G_IQ2XXS,
+    FMT_IQ2XS  = 32u + G_IQ2XS,
     FMT_IQ3XXS = 32u + G_IQ3XXS,
     FMT_IQ3S   = 32u + G_IQ3S,
+    FMT_IQ2S   = 32u + G_IQ2S,
+    IQ2XXS_TABLE_OFFSET = 0u,
     IQ3S_TABLE_OFFSET   = 512u,
     IQ3XXS_TABLE_OFFSET = 1024u,
-    TABLES_WORDS        = 1536u
+    IQ2S_TABLE_OFFSET   = 1280u,
+    IQ2XS_TABLE_OFFSET  = 3328u,
+    TABLES_WORDS        = 4352u
 };
 
 typedef struct {
@@ -78,7 +88,6 @@ static float u32_to_f32(uint32_t u) {
     return v;
 }
 
-// IEEE-754 binary16 -> binary32 (exact for all normal/subnormal values used in d).
 static float fp16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31;
     uint32_t exp  = (h >> 10) & 31u;
@@ -119,14 +128,32 @@ static int32_t round_even_i32(float x) {
     return (int32_t)r;
 }
 
-// Populate deterministic IQ3_S (entries in [1,15]) and IQ3_XXS (entries in [4,62]) grids
-// matching the exact signed-INT8-representable value domains of ggml's iq3s_grid/iq3xxs_grid.
-static void fill_iq3_tables(uint32_t *arena, uint32_t tables_base) {
+static int is_iq3(uint32_t fmt_g) {
+    return fmt_g == G_IQ3XXS || fmt_g == G_IQ3S;
+}
+
+static int is_split_k16(uint32_t fmt_g) {
+    return fmt_g == G_IQ2XS || fmt_g == G_IQ2S;
+}
+
+// Populate deterministic IQ2/IQ3 tables spanning the exact signed-INT8-representable
+// value domains of ggml's iq2xxs/iq2xs/iq2s ([8..43], strictly nonzero), iq3s ([1..15]), and iq3xxs ([4..62]).
+static void fill_iq_tables(uint32_t *arena, uint32_t tables_base) {
     memset(arena + tables_base, 0, TABLES_WORDS * sizeof(uint32_t));
+    for (uint32_t i = 0; i < 256u; i++) {
+        for (uint32_t w = 0; w < 2u; w++) {
+            uint32_t word = 0;
+            for (uint32_t b = 0; b < 4u; b++) {
+                uint32_t val = 8u + ((i * 5u + w * 13u + b * 7u) % 36u); // [8..43]
+                word |= (val & 255u) << (8u * b);
+            }
+            arena[tables_base + IQ2XXS_TABLE_OFFSET + 2u * i + w] = word;
+        }
+    }
     for (uint32_t i = 0; i < 512u; i++) {
         uint32_t word = 0;
         for (uint32_t b = 0; b < 4u; b++) {
-            uint32_t val = 1u + 2u * (((i * 7u + b * 3u + 1u) & 7u)); // odd in [1..15]
+            uint32_t val = 1u + 2u * (((i * 7u + b * 3u + 1u) & 7u)); // [1..15]
             word |= (val & 255u) << (8u * b);
         }
         arena[tables_base + IQ3S_TABLE_OFFSET + i] = word;
@@ -134,15 +161,39 @@ static void fill_iq3_tables(uint32_t *arena, uint32_t tables_base) {
     for (uint32_t i = 0; i < 256u; i++) {
         uint32_t word = 0;
         for (uint32_t b = 0; b < 4u; b++) {
-            uint32_t val = 4u + 2u * (((i * 11u + b * 5u) % 30u)); // even in [4..62]
+            uint32_t val = 4u + 2u * (((i * 11u + b * 5u) % 30u)); // [4..62]
             word |= (val & 255u) << (8u * b);
         }
         arena[tables_base + IQ3XXS_TABLE_OFFSET + i] = word;
     }
+    for (uint32_t i = 0; i < 1024u; i++) {
+        for (uint32_t w = 0; w < 2u; w++) {
+            uint32_t word = 0;
+            for (uint32_t b = 0; b < 4u; b++) {
+                uint32_t val = 8u + ((i * 3u + w * 17u + b * 11u) % 36u); // [8..43]
+                word |= (val & 255u) << (8u * b);
+            }
+            arena[tables_base + IQ2S_TABLE_OFFSET + 2u * i + w] = word;
+        }
+    }
+    for (uint32_t i = 0; i < 512u; i++) {
+        for (uint32_t w = 0; w < 2u; w++) {
+            uint32_t word = 0;
+            for (uint32_t b = 0; b < 4u; b++) {
+                uint32_t val = 8u + ((i * 9u + w * 7u + b * 5u) % 36u); // [8..43]
+                word |= (val & 255u) << (8u * b);
+            }
+            arena[tables_base + IQ2XS_TABLE_OFFSET + 2u * i + w] = word;
+        }
+    }
 }
 
 static uint32_t weight_tile_words(uint32_t fmt_g) {
-    return fmt_g == G_IQ3XXS ? 98u : 110u;
+    if (fmt_g == G_IQ2XXS) return 66u;
+    if (fmt_g == G_IQ2XS)  return 74u;
+    if (fmt_g == G_IQ2S)   return 82u;
+    if (fmt_g == G_IQ3XXS) return 98u;
+    return 110u; // G_IQ3S
 }
 
 static uint32_t weight_matrix_words(uint32_t fmt_g, uint32_t rows, uint32_t blocks) {
@@ -171,21 +222,21 @@ static uint16_t read_u16_word(const uint32_t *arena, uint32_t base_word, uint32_
     return (uint16_t)((arena[base_word + byte_off / 4u] >> (8u * (byte_off % 4u))) & 0xffffu);
 }
 
-// Fill one compact IQ3_XXS or IQ3_S weight matrix in Arena.
-static void fill_packed_iq3_matrix(uint32_t *arena, uint32_t base, uint32_t fmt_g,
-                                   uint32_t rows, uint32_t blocks) {
+static void fill_packed_iq_matrix(uint32_t *arena, uint32_t base, uint32_t fmt_g,
+                                  uint32_t rows, uint32_t blocks) {
     uint32_t size = weight_tile_words(fmt_g);
     uint32_t total_blocks = rows * blocks;
     uint32_t tiles = (total_blocks + 31u) / 32u;
+    int three = is_iq3(fmt_g);
     memset(arena + base, 0, (size_t)tiles * size * sizeof(uint32_t));
 
     for (uint32_t idx = 0; idx < total_blocks; idx++) {
         uint32_t tile = base + (idx / 32u) * size;
         uint32_t lane = idx % 32u;
-        uint32_t meta = tile + 96u;
+        uint32_t meta = tile + (three ? 96u : 64u);
         arena[tile + lane] = xrand();
         arena[tile + 32u + lane] = xrand();
-        arena[tile + 64u + lane] = xrand();
+        if (three) arena[tile + 64u + lane] = xrand();
         if ((lane % 8u) == 0u) {
             float d = 0.015625f * (float)(1u + (xrand() % 8u));
             write_u16_word(arena, meta, 2u * (lane / 8u), f32_to_fp16_simple(d));
@@ -198,11 +249,20 @@ static void fill_packed_iq3_matrix(uint32_t *arena, uint32_t base, uint32_t fmt_
             if ((lane & 1u) == 0u) cur = (uint8_t)((cur & 0xf0u) | sc);
             else cur = (uint8_t)((cur & 0x0fu) | (sc << 4));
             write_u8_word(arena, meta, soff, cur);
+        } else if (fmt_g == G_IQ2XS) {
+            // Distinct low/high 4-bit subblock scales to exercise split K16 scaling.
+            uint8_t sc0 = (uint8_t)(xrand() & 15u);
+            uint8_t sc1 = (uint8_t)((sc0 + 1u + (xrand() % 14u)) & 15u);
+            write_u8_word(arena, meta, 8u + lane, (uint8_t)(sc0 | (sc1 << 4)));
+        } else if (fmt_g == G_IQ2S) {
+            write_u8_word(arena, meta, 8u + lane, (uint8_t)(xrand() & 0xffu));
+            uint8_t sc0 = (uint8_t)(xrand() & 15u);
+            uint8_t sc1 = (uint8_t)((sc0 + 1u + (xrand() % 14u)) & 15u);
+            write_u8_word(arena, meta, 40u + lane, (uint8_t)(sc0 | (sc1 << 4)));
         }
     }
 }
 
-// Fill Q8_0 activation blocks (10 uint32 words per K32 block: [scale, 8x int8x4, sum]).
 static void fill_q8_activations(uint32_t *arena, uint32_t qx_base, uint32_t num_tokens, uint32_t blocks) {
     for (uint32_t tok = 0; tok < num_tokens; tok++) {
         for (uint32_t kb = 0; kb < blocks; kb++) {
@@ -224,32 +284,31 @@ static void fill_q8_activations(uint32_t *arena, uint32_t qx_base, uint32_t num_
     }
 }
 
-// Independent CPU decoder for one K32 block of packed IQ3_XXS or IQ3_S.
-static void cpu_decode_iq3_block(const uint32_t *arena, uint32_t tables_base,
-                                 uint32_t weight_base, uint32_t fmt_g, uint32_t idx,
-                                 int8_t out_codes[32], float *out_scale) {
+// Independent CPU decoder for one K32 block of packed IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S.
+static void cpu_decode_iq_block(const uint32_t *arena, uint32_t tables_base,
+                                uint32_t weight_base, uint32_t fmt_g, uint32_t idx,
+                                int8_t out_codes[32], float out_scale[2]) {
     uint32_t size = weight_tile_words(fmt_g);
+    int three = is_iq3(fmt_g);
     uint32_t tile = weight_base + (idx / 32u) * size;
     uint32_t lane = idx % 32u;
-    uint32_t meta = tile + 96u;
+    uint32_t meta = tile + (three ? 96u : 64u);
 
     uint32_t lo = arena[tile + lane];
     uint32_t signs = arena[tile + 32u + lane];
-    uint32_t hi = arena[tile + 64u + lane];
+    uint32_t hi = three ? arena[tile + 64u + lane] : 0u;
     uint16_t d_half = read_u16_word(arena, meta, 2u * (lane / 8u));
     float d = fp16_to_f32(d_half);
 
     uint32_t header = (uint32_t)d_half;
     uint32_t table_off = 0;
-    float factor = 1.0f;
 
-    if (fmt_g == G_IQ3S) {
-        uint32_t sc = (read_u8_word(arena, meta, 40u + lane / 2u) >> (4u * (lane % 2u))) & 15u;
+    if (fmt_g == G_IQ3S || fmt_g == G_IQ2S) {
+        uint32_t sc = three ? ((read_u8_word(arena, meta, 40u + lane / 2u) >> (4u * (lane % 2u))) & 15u)
+                            : (uint32_t)read_u8_word(arena, meta, 40u + lane);
         uint32_t extra = read_u8_word(arena, meta, 8u + lane);
         header |= (sc << 16) | (extra << 24);
-        table_off = tables_base + IQ3S_TABLE_OFFSET;
-        factor = (float)(1u + 2u * sc);
-        *out_scale = d * factor;
+        table_off = tables_base + (three ? IQ3S_TABLE_OFFSET : IQ2S_TABLE_OFFSET);
     } else {
         uint32_t extra = (((signs >> 7) & 0x01010101u) * 0x01020408u) >> 24;
         signs &= 0x7f7f7f7fu;
@@ -257,18 +316,42 @@ static void cpu_decode_iq3_block(const uint32_t *arena, uint32_t tables_base,
         parity ^= parity >> 2;
         parity ^= parity >> 1;
         signs |= (parity & 0x01010101u) << 7;
-        header |= extra * 0x110000u;
-        table_off = tables_base + IQ3XXS_TABLE_OFFSET;
-        uint32_t sc = (header >> 16) & 15u;
-        factor = 0.5f + (float)sc;
-        *out_scale = d * factor * 0.5f;
+        if (fmt_g == G_IQ2XS) {
+            extra = (extra | (extra << 2)) & 0x33u;
+            extra = (extra | (extra << 1)) & 0x55u;
+            header |= (extra << 24) | ((uint32_t)read_u8_word(arena, meta, 8u + lane) << 16);
+            table_off = tables_base + IQ2XS_TABLE_OFFSET;
+        } else {
+            header |= extra * 0x110000u;
+            table_off = tables_base + (three ? IQ3XXS_TABLE_OFFSET : IQ2XXS_TABLE_OFFSET);
+        }
+    }
+
+    uint32_t sc0 = (header >> 16) & 15u;
+    uint32_t sc1 = (header >> 20) & 15u;
+    if (fmt_g == G_IQ3S) {
+        out_scale[0] = out_scale[1] = d * (float)(1u + 2u * sc0);
+    } else if (fmt_g == G_IQ3XXS) {
+        out_scale[0] = out_scale[1] = d * (0.5f + (float)sc0) * 0.5f;
+    } else if (fmt_g == G_IQ2XXS) {
+        out_scale[0] = out_scale[1] = d * 0.25f * (0.5f + (float)sc0);
+    } else {
+        out_scale[0] = d * 0.25f * (0.5f + (float)sc0);
+        out_scale[1] = d * 0.25f * (0.5f + (float)sc1);
     }
 
     for (uint32_t j = 0; j < 4u; j++) {
         uint32_t extra_bits = (header >> (24u + 2u * j)) & 3u;
-        uint32_t pair = ((j < 2u ? lo : hi) >> (16u * (j % 2u))) & 65535u;
-        uint32_t a = arena[table_off + (pair & 255u) + ((extra_bits & 1u) << 8)];
-        uint32_t b = arena[table_off + (pair >> 8) + ((extra_bits & 2u) << 7)];
+        uint32_t a = 0, b = 0;
+        if (three) {
+            uint32_t pair = ((j < 2u ? lo : hi) >> (16u * (j % 2u))) & 65535u;
+            a = arena[table_off + (pair & 255u) + ((extra_bits & 1u) << 8)];
+            b = arena[table_off + (pair >> 8) + ((extra_bits & 2u) << 7)];
+        } else {
+            uint32_t code = ((lo >> (8u * j)) & 255u) | (extra_bits << 8);
+            a = arena[table_off + 2u * code];
+            b = arena[table_off + 2u * code + 1u];
+        }
         uint32_t mask = signs >> (8u * j);
         for (uint32_t k = 0; k < 4u; k++) {
             int32_t va = (int32_t)((a >> (8u * k)) & 255u);
@@ -276,14 +359,13 @@ static void cpu_decode_iq3_block(const uint32_t *arena, uint32_t tables_base,
             if ((mask >> k) & 1u) va = -va;
             if ((mask >> (k + 4u)) & 1u) vb = -vb;
             if (va < -128 || va > 127 || vb < -128 || vb > 127)
-                die("reconstructed IQ3 weight out of signed int8 range");
+                die("reconstructed IQ2/IQ3 weight out of signed int8 range");
             out_codes[8u * j + k] = (int8_t)va;
             out_codes[8u * j + 4u + k] = (int8_t)vb;
         }
     }
 }
 
-// Independent CPU reference matching qwen4_routed_int8_coop.comp semantics.
 static void cpu_reference_segment(const uint32_t *arena, const PushParams *p,
                                   uint32_t first_fmt, uint32_t second_fmt,
                                   uint32_t seg, uint32_t num_segs,
@@ -296,6 +378,8 @@ static void cpu_reference_segment(const uint32_t *arena, const PushParams *p,
     uint32_t blocks = p->cols / 32u;
     uint32_t fmt0 = (first_fmt & 255u) - 32u;
     uint32_t fmt1 = second_fmt ? ((second_fmt & 255u) - 32u) : 0u;
+    int split0 = is_split_k16(fmt0);
+    int split1 = second_fmt ? is_split_k16(fmt1) : 0;
 
     float *hvals = second_fmt ? xcalloc((size_t)p->rows * n, sizeof(float)) : NULL;
 
@@ -308,13 +392,13 @@ static void cpu_reference_segment(const uint32_t *arena, const PushParams *p,
 
             for (uint32_t kb = 0; kb < blocks; kb++) {
                 int8_t wg[32], wu[32], act[32];
-                float wsg = 0.0f, wsu = 0.0f;
+                float wsg[2] = {0.0f, 0.0f}, wsu[2] = {0.0f, 0.0f};
                 uint32_t tile_idx = row * blocks + kb;
-                cpu_decode_iq3_block(arena, p->tables, p->a + expert * p->first_stride,
-                                     fmt0, tile_idx, wg, &wsg);
+                cpu_decode_iq_block(arena, p->tables, p->a + expert * p->first_stride,
+                                    fmt0, tile_idx, wg, wsg);
                 if (second_fmt) {
-                    cpu_decode_iq3_block(arena, p->tables, p->b + expert * p->second_stride,
-                                         fmt1, tile_idx, wu, &wsu);
+                    cpu_decode_iq_block(arena, p->tables, p->b + expert * p->second_stride,
+                                        fmt1, tile_idx, wu, wsu);
                 }
                 uint32_t q = p->qx + (token * blocks + kb) * 10u;
                 float asc = u32_to_f32(arena[q]);
@@ -324,13 +408,21 @@ static void cpu_reference_segment(const uint32_t *arena, const PushParams *p,
                         act[4u * j + i] = (int8_t)((word >> (8u * i)) & 0xffu);
                     }
                 }
-                int32_t dg = 0, du = 0;
-                for (uint32_t k = 0; k < 32u; k++) {
-                    dg += (int32_t)wg[k] * (int32_t)act[k];
-                    if (second_fmt) du += (int32_t)wu[k] * (int32_t)act[k];
+                int32_t dg0 = 0, dg1 = 0, du0 = 0, du1 = 0;
+                for (uint32_t k = 0; k < 16u; k++) {
+                    dg0 += (int32_t)wg[k] * (int32_t)act[k];
+                    if (second_fmt) du0 += (int32_t)wu[k] * (int32_t)act[k];
                 }
-                g_acc += (float)dg * wsg * asc;
-                if (second_fmt) u_acc += (float)du * wsu * asc;
+                for (uint32_t k = 16u; k < 32u; k++) {
+                    dg1 += (int32_t)wg[k] * (int32_t)act[k];
+                    if (second_fmt) du1 += (int32_t)wu[k] * (int32_t)act[k];
+                }
+                if (split0) g_acc += (float)dg0 * wsg[0] * asc + (float)dg1 * wsg[1] * asc;
+                else g_acc += (float)(dg0 + dg1) * wsg[0] * asc;
+                if (second_fmt) {
+                    if (split1) u_acc += (float)du0 * wsu[0] * asc + (float)du1 * wsu[1] * asc;
+                    else u_acc += (float)(du0 + du1) * wsu[0] * asc;
+                }
             }
 
             if (!second_fmt) {
@@ -420,10 +512,8 @@ static int compare_q8_blocks(const uint32_t *got, const uint32_t *ref, size_t nu
 }
 
 static int self_test_cpu(void) {
-    // Verify independent CPU reference across IQ3_XXS and IQ3_S, single & paired,
-    // all active job counts 1..64, multiple K32 blocks, multiple row tiles, and negative cases.
-    const uint32_t formats[2] = {FMT_IQ3XXS, FMT_IQ3S};
-    for (int f = 0; f < 2; f++) {
+    const uint32_t formats[5] = {FMT_IQ2XXS, FMT_IQ2XS, FMT_IQ2S, FMT_IQ3XXS, FMT_IQ3S};
+    for (int f = 0; f < 5; f++) {
         uint32_t fmt = formats[f];
         uint32_t fmt_g = fmt - 32u;
         uint32_t rows = 128u, blocks = 4u, cols = blocks * 32u;
@@ -444,51 +534,49 @@ static int self_test_cpu(void) {
         p.slot_input = 1u;
         p.used = 1u;
 
-        fill_iq3_tables(arena, p.tables);
-        fill_packed_iq3_matrix(arena, p.a, fmt_g, rows, blocks);
-        fill_packed_iq3_matrix(arena, p.b, fmt_g, rows, blocks);
+        fill_iq_tables(arena, p.tables);
+        fill_packed_iq_matrix(arena, p.a, fmt_g, rows, blocks);
+        fill_packed_iq_matrix(arena, p.b, fmt_g, rows, blocks);
         fill_q8_activations(arena, p.qx, 64u, blocks);
 
-        for (uint32_t n = 1u; n <= 64u; n++) {
+        const uint32_t job_counts[7] = {1u, 15u, 16u, 17u, 32u, 33u, 64u};
+        for (int jc = 0; jc < 7; jc++) {
+            uint32_t n = job_counts[jc];
             arena[p.order] = (n << 24) | 0u;
             for (uint32_t i = 0; i < n; i++) {
                 arena[p.ids + i] = 0u;
                 arena[p.order + 1u + i] = i;
             }
-            if (n == 1u || n == 15u || n == 16u || n == 17u || n == 32u || n == 33u || n == 64u) {
-                float *fp32 = xcalloc((size_t)n * rows, sizeof(float));
-                cpu_reference_segment(arena, &p, fmt, 0u, 0u, 1u, fp32, NULL);
-                float max_err = 0.0f;
-                if (!compare_fp32_tol(fp32, fp32, (size_t)n * rows, 1e-4f, 1e-4f, &max_err))
-                    die("self-test fp32 identity failed");
-                // Negative check: perturb one value
-                float *bad = xmalloc((size_t)n * rows * sizeof(float));
-                memcpy(bad, fp32, (size_t)n * rows * sizeof(float));
-                bad[0] += 1.0f;
-                if (compare_fp32_tol(bad, fp32, (size_t)n * rows, 1e-4f, 1e-4f, &max_err))
-                    die("self-test fp32 negative check did not catch mismatch");
-                free(bad);
-                free(fp32);
+            float *fp32 = xcalloc((size_t)n * rows, sizeof(float));
+            cpu_reference_segment(arena, &p, fmt, 0u, 0u, 1u, fp32, NULL);
+            float max_err = 0.0f;
+            if (!compare_fp32_tol(fp32, fp32, (size_t)n * rows, 1e-4f, 1e-4f, &max_err))
+                die("self-test fp32 identity failed");
+            float *bad = xmalloc((size_t)n * rows * sizeof(float));
+            memcpy(bad, fp32, (size_t)n * rows * sizeof(float));
+            bad[0] += 1.0f;
+            if (compare_fp32_tol(bad, fp32, (size_t)n * rows, 1e-4f, 1e-4f, &max_err))
+                die("self-test fp32 negative check did not catch mismatch");
+            free(bad);
+            free(fp32);
 
-                size_t qblocks = ((size_t)n * rows) / 32u;
-                uint32_t *q8 = xcalloc(qblocks * 10u, sizeof(uint32_t));
-                cpu_reference_segment(arena, &p, fmt, fmt, 0u, 1u, NULL, q8);
-                uint32_t max_diff = 0;
-                if (!compare_q8_blocks(q8, q8, qblocks, &max_diff))
-                    die("self-test q8 identity failed");
-                // Negative check: corrupt Q8 signed sum
-                uint32_t *bad_q8 = xmalloc(qblocks * 10u * sizeof(uint32_t));
-                memcpy(bad_q8, q8, qblocks * 10u * sizeof(uint32_t));
-                bad_q8[9] ^= 1u;
-                if (compare_q8_blocks(bad_q8, q8, qblocks, &max_diff))
-                    die("self-test q8 negative check did not catch corrupted sum");
-                free(bad_q8);
-                free(q8);
-            }
+            size_t qblocks = ((size_t)n * rows) / 32u;
+            uint32_t *q8 = xcalloc(qblocks * 10u, sizeof(uint32_t));
+            cpu_reference_segment(arena, &p, fmt, fmt, 0u, 1u, NULL, q8);
+            uint32_t max_diff = 0;
+            if (!compare_q8_blocks(q8, q8, qblocks, &max_diff))
+                die("self-test q8 identity failed");
+            uint32_t *bad_q8 = xmalloc(qblocks * 10u * sizeof(uint32_t));
+            memcpy(bad_q8, q8, qblocks * 10u * sizeof(uint32_t));
+            bad_q8[9] ^= 1u;
+            if (compare_q8_blocks(bad_q8, q8, qblocks, &max_diff))
+                die("self-test q8 negative check did not catch corrupted sum");
+            free(bad_q8);
+            free(q8);
         }
         free(arena);
     }
-    printf("PASS: CPU quantization reference self-test (IQ3_XXS + IQ3_S, single + paired, negative checks)\n");
+    printf("PASS: CPU quantization reference self-test (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S, single + paired, negative checks)\n");
     return 0;
 }
 
@@ -523,7 +611,7 @@ static int run_gpu_case(VkDevice dev, VkQueue queue, uint32_t qfam, VkShaderModu
                         uint32_t first_fmt, uint32_t second_fmt,
                         uint32_t rows, uint32_t blocks, uint32_t n_jobs, const char *label) {
     uint32_t fmt_g = (first_fmt & 255u) - 32u;
-    uint32_t spec_vals[5] = {first_fmt, second_fmt, 0u, 0u, 0u};
+    uint32_t spec_vals[5] = {first_fmt, second_fmt, 0u, 0u, 1u}; /* rdna4_fragments=1 for RX 9070 (gfx1201) */
     VkSpecializationMapEntry entries[5];
     for (uint32_t i = 0; i < 5u; i++) {
         entries[i].constantID = i;
@@ -554,11 +642,10 @@ static int run_gpu_case(VkDevice dev, VkQueue queue, uint32_t qfam, VkShaderModu
     VkPipeline pipe = VK_NULL_HANDLE;
     vk_check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipe), "create coop pipeline");
 
-    // Build Arena layout with 2 experts and sentinel padding after output.
     uint32_t num_experts = 2u;
     uint32_t mat_words = weight_matrix_words(fmt_g, rows, blocks);
     uint32_t qx_words = 64u * blocks * 10u;
-    uint32_t out_words = (n_jobs + 4u) * rows; // +4 sentinel jobs
+    uint32_t out_words = (n_jobs + 4u) * rows;
     uint32_t q8_words = ((n_jobs + 4u) * rows / 32u) * 10u;
     uint32_t total_words = TABLES_WORDS + num_experts * 2u * mat_words + qx_words + out_words + q8_words + 256u;
     size_t arena_bytes = (size_t)total_words * sizeof(uint32_t);
@@ -604,19 +691,17 @@ static int run_gpu_case(VkDevice dev, VkQueue queue, uint32_t qfam, VkShaderModu
 
     uint32_t *arena = (uint32_t *)mapped;
     memset(arena, 0, arena_bytes);
-    fill_iq3_tables(arena, p.tables);
+    fill_iq_tables(arena, p.tables);
     for (uint32_t e = 0; e < num_experts; e++) {
-        fill_packed_iq3_matrix(arena, p.a + e * mat_words, fmt_g, rows, blocks);
-        fill_packed_iq3_matrix(arena, p.b + e * mat_words, fmt_g, rows, blocks);
+        fill_packed_iq_matrix(arena, p.a + e * mat_words, fmt_g, rows, blocks);
+        fill_packed_iq_matrix(arena, p.b + e * mat_words, fmt_g, rows, blocks);
     }
     fill_q8_activations(arena, p.qx, 64u, blocks);
 
-    // Fill output + sentinel region with 0xDEADBEEF to verify inactive slots are untouched.
     const uint32_t sentinel = 0xDEADBEEFu;
     for (uint32_t i = 0; i < out_words; i++) arena[p.outvec + i] = sentinel;
     for (uint32_t i = 0; i < q8_words; i++) arena[p.residual + i] = sentinel;
 
-    // 1 segment with expert=1 (non-zero expert stride check).
     arena[p.order] = (n_jobs << 24) | 0u;
     for (uint32_t i = 0; i < n_jobs; i++) {
         arena[p.ids + i] = 1u;
@@ -831,6 +916,14 @@ int main(int argc, char **argv) {
         uint32_t fmt0, fmt1, rows, blocks, n;
         const char *label;
     } cases[] = {
+        {FMT_IQ2XXS, 0u,          64u, 2u,  1u, "IQ2_XXS single n=1"},
+        {FMT_IQ2XXS, 0u,         128u, 4u, 64u, "IQ2_XXS single n=64 2-row-tiles"},
+        {FMT_IQ2XXS, FMT_IQ2XXS,  64u, 4u, 17u, "IQ2_XXS paired SwiGLU+Q8 n=17"},
+        {FMT_IQ2XXS, FMT_IQ2XXS, 128u, 4u, 64u, "IQ2_XXS paired SwiGLU+Q8 n=64"},
+        {FMT_IQ2XS,  0u,          64u, 4u, 15u, "IQ2_XS  single n=15 (split K16)"},
+        {FMT_IQ2XS,  FMT_IQ2XS,  128u, 4u, 64u, "IQ2_XS  paired SwiGLU+Q8 n=64"},
+        {FMT_IQ2S,   0u,          64u, 4u, 33u, "IQ2_S   single n=33 (split K16)"},
+        {FMT_IQ2S,   FMT_IQ2S,   128u, 4u, 64u, "IQ2_S   paired SwiGLU+Q8 n=64"},
         {FMT_IQ3XXS, 0u,          64u, 2u,  1u, "IQ3_XXS single n=1"},
         {FMT_IQ3XXS, 0u,          64u, 4u, 15u, "IQ3_XXS single n=15"},
         {FMT_IQ3XXS, 0u,         128u, 4u, 16u, "IQ3_XXS single n=16 2-row-tiles"},

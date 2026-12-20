@@ -96,18 +96,27 @@ Historical screening cells (superseded by the current state below):
 | FP16 WMMA (default) | 3818 / 3852 / 3854 | 120–160 | matched baseline cells |
 | INT8 DP4A (opt-in, disabled) | 2902 / 3162 / 3181 | 105–160 | 17–24% slower; divergent output |
 
-Current status (2026-12-19): the native INT8 cooperative-matrix routed kernel
-(`shaders/qwen4_routed_int8_coop.comp`, per-subgroup scratch/matrix scheduling)
-is built and integrated, and validated bit-exact on the diagnostic harness
-(9/9 on RX 9070), but the production server path for the available GSQ-RCO/Swift
-models is NOT exercised as INT8: their routed FFN gate/up are mostly IQ2_XXS/
-IQ2_S/IQ2_XS/IQ1_M (only blk.7 is IQ3_S), while the coop/DP4A kernels support
-only IQ3_XXS/IQ3_S gate/up, so the policy correctly declines and falls back to
-the routed WMMA — now with an explicit warning (FIX10) and a device-capability
-gate (FIX09). The 8,000 tok/s target was not met and no INT8 production
-benchmark or equivalence claim is made. Use `diagnostics/p8k-rx9070-validate.sh` for matched 3-repeat cold 8K/16K RX 9070 runs. See [STATE.md](docs/STATE.md) P8K and
+Current status (2026-12-20): matched 3-repeat cold server runs on RX 9070
+(`32768:4096`, `GSQ-RCO-IQ3_XXS`, `diagnostics/p8k-rx9070-validate.sh`,
+`native_int8_executed_without_fallback: true`, `int8_selected_count: 192`,
+`greedy_exact_match: true`, Stage 4 **24/24** GPU equivalence PASS):
+
+| Path | Cold 8K (`8,215` tok, median) | Cold 16K (`16,407` tok, median) | Note |
+|---|---:|---:|---|
+| FP16 WMMA (production default) | `3,779.8` tok/s | `3,876.6` tok/s | matched baseline (`32768:4096`) |
+| Native INT8 Coop v1 (`coopMatStore`) | `3,122.0` tok/s | `3,198.5` tok/s | -17.1% vs FP16 (LDS/barrier bound) |
+| Native INT8 Coop v2 (K64 reg-frag) | **`3,840.0` tok/s** | **`3,931.4` tok/s** | **+1.6% / +1.4% vs FP16**; 0 fallbacks |
+
+The v2 K64 register-fragment routed kernel (`shaders/qwen4_routed_int8_coop.comp`,
+18,176 B LDS, zero `coopMatStore`/`tilebuf`/`hvals`, compact `IQ2_XXS`/`IQ2_XS`/
+`IQ2_S`/`IQ3_XXS`/`IQ3_S`) beats FP16 WMMA on RX 9070, but the **8,000 tok/s**
+target is **not yet met** (routed MoE is 16.8% of total prefill time; dense
+`qwen4_dense_wmma.comp` at 33.2% is next) and FP16 remains the production default.
+Short 32-token decode bursts after cold prefill showed 20–33% thermal/PLE variance
+in both directions (`decode_qwen4` is unchanged); warmed `max_tokens: 128` decode
+validation remains open. See [STATE.md](docs/STATE.md) P8K and
 [docs/evidence/p8k-coop-review-459a5d5.md](docs/evidence/p8k-coop-review-459a5d5.md)
-for the full record, the mixed-precision finding and the remaining acceptance.
+for the full record and remaining acceptance gates.
 
 ## Reproduce and inspect evidence
 

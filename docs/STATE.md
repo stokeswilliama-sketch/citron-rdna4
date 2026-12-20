@@ -168,23 +168,28 @@ the best measured FP16 prefill remains ~3.85K tok/s at 32K/4096.
   under INT8, 128K/256K behavior, memory attribution. No performance or quality
   gate is claimed for the INT8 path.
 
-**Gate separation and remaining blockers to a validated 8,000 tok/s result:**
-- *Primitive correctness*: CLOSED on RX 9070 (9/9 native INT8 coop-mat cases; harness
-  integer-mismatch gate fixed and host-verified with `--self-test-negative`).
-- *Production kernel correctness*: OPEN on physical GPU. `shaders/qwen4_routed_int8_coop.comp`
-  includes FIX01–FIX08, hoisted weight fragment loads, column-major activation staging with
-  16-byte-aligned strided LDS (`SW_STRIDE=48`, `SA_STRIDE=48`), and runtime hardware
-  capability enforcement (`citron_int8_coop_capable` / `Compute.int8_coop_capable?` with
-  pre-submission FP16 fallback). Host CPU reference and portable tests pass; physical RX 9070
-  execution of `diagnostics/p8k-routed-int8-equivalence.c` (16 IQ3_XXS/IQ3_S cases) is pending.
-- *Production throughput (8,000 tok/s cold 8K–16K)*: OPEN. Requires physical RX 9070
-  matched FP16 vs native INT8 benchmarking via `diagnostics/p8k-rx9070-validate.sh` (3+ cold
-  repetitions) on a model with IQ3_XXS/IQ3_S routed gate/up tensors (current local GSQ-RCO/Swift
-  variants ship IQ2_XXS gate/up and fall back to FP16 WMMA with an explicit warning), plus
-  profiling-driven optimization if throughput remains below 8,000 tok/s.
+**Gate separation and remaining blockers to a validated 8,000 tok/s result (updated 2026-12-20):**
+- *Primitive correctness*: CLOSED on RX 9070 (9/9 native INT8 coop-mat cases exact, 0 mismatches;
+  harness integer-mismatch gate fixed and host-verified with `--self-test-negative`).
+- *Routed production kernel correctness*: CLOSED on RX 9070. `shaders/qwen4_routed_int8_coop.comp`
+  (v2: K64-blocked `shared uint` staging, 18,176 B LDS, direct `fragment_row` register scaling
+  with 0 `coopMatStore` / `tilebuf` / `hvals`, register-only SwiGLU+Q8 epilogue, and all five
+  compact GSQ-RCO/Swift routed formats `IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`) passed
+  **24/24** GPU equivalence cases against the independent CPU reference (`max_q8_diff=0`) and
+  executed end-to-end on `GSQ-RCO-IQ3_XXS` with zero fallbacks (`int8_selected_count: 192`,
+  `fallbacks: []`, `greedy_exact_match: true`, 128K health check PASS, VRAM guard OOM rejection
+  + fresh-process completion recovery PASS).
+- *Production throughput (8,000 tok/s cold 8K–16K)*: OPEN. Matched 3-repeat cold server runs on
+  RX 9070 (`32768:4096`, `GSQ-RCO-IQ3_XXS`) beat FP16 WMMA for the first time — **3,840.0** vs
+  **3,779.8 tok/s** at 8,215 tokens (+1.6%; +23.0% over v1's 3,122.0) and **3,931.4** vs
+  **3,876.6 tok/s** at 16,407 tokens (+1.4%; +22.9% over v1's 3,198.5) — but remain below the
+  8,000 tok/s target because routed MoE is only 16.8% of total prefill time. Next optimization
+  targets: native INT8 coop-mat for `shaders/qwen4_dense_wmma.comp` (`backbone`/`hc`/`small`/
+  `dense`, 33.2% of prefill), followed by `qwen4_delta_wave` (13.1%) and `qwen4_sparse_gated` (7.6%).
 - *Release readiness*: OPEN. FP16 remains the production default and `auto` remains conservative
-  until all correctness, throughput, decode (<=2% regression), DFlash2, 128K, and memory-recovery
-  gates pass.
+  until the 8,000 tok/s target, warmed `max_tokens: 128` decode gate (short 32-token bursts
+  after cold prefill showed 20–33% thermal/PLE variance in both directions despite unchanged
+  `decode_qwen4`), DFlash2, and full memory-attribution gates pass.
 
 ## Evidence and work tracking
 

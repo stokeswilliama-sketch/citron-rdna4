@@ -110,3 +110,41 @@ class PrefillInt8CapabilityEnforcementTest < Minitest::Test
     end
   end
 end
+
+class PrefillInt8GsqRcoFormatsTest < Minitest::Test
+  def setup
+    @coop_env = {
+      'CITRON_RDNA4_PREFILL_MATH' => 'int8',
+      'CITRON_RDNA4_PREFILL_INT8_VALIDATED' => '1',
+      'CITRON_RDNA4_PREFILL_INT8_CAPABLE' => '1',
+      'CITRON_RDNA4_PREFILL_INT8_BACKEND' => 'coop'
+    }
+    @dp4a_env = @coop_env.merge('CITRON_RDNA4_PREFILL_INT8_BACKEND' => 'dp4a')
+  end
+
+  def test_coop_supports_all_compact_gsq_rco_iq2_and_iq3_formats
+    [16, 17, 18, 21, 22].each do |fmt|
+      assert_equal 'qwen4_routed_int8_coop',
+        Citron::PrefillPolicy.int8_routed_shader(32 + fmt, 32 + fmt, @coop_env),
+        "expected coop support for paired format #{fmt}"
+      assert_equal 'qwen4_routed_int8_coop',
+        Citron::PrefillPolicy.int8_routed_shader(32 + fmt, 0, @coop_env),
+        "expected coop support for single format #{fmt}"
+      assert_nil Citron::PrefillPolicy.int8_unsupported_reason(32 + fmt, 32 + fmt, @coop_env)
+    end
+  end
+
+  def test_dp4a_still_rejects_iq2_formats
+    [16, 17, 22].each do |fmt|
+      assert_nil Citron::PrefillPolicy.int8_routed_shader(32 + fmt, 32 + fmt, @dp4a_env)
+      assert_match(/INT8_ROUTED_FORMATS/, Citron::PrefillPolicy.int8_unsupported_reason(32 + fmt, 32 + fmt, @dp4a_env))
+    end
+  end
+
+  def test_coop_rejects_non_compact_iq1_m_and_q4_k
+    [29, 12].each do |fmt|
+      assert_nil Citron::PrefillPolicy.int8_routed_shader(32 + fmt, 32 + fmt, @coop_env)
+      assert_match(/INT8_COOP_ROUTED_FORMATS/, Citron::PrefillPolicy.int8_unsupported_reason(32 + fmt, 32 + fmt, @coop_env))
+    end
+  end
+end
