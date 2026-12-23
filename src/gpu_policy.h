@@ -14,7 +14,7 @@ static inline CitronGpuClass citron_classify_gpu(unsigned vendor, unsigned devic
     if (vendor != 0x1002 || !discrete) return CITRON_GPU_OTHER;
     /* Navi 31 IDs are shared: preserve upstream board-name matching. */
     if (strstr(name, "7900 XTX")) return CITRON_GPU_XTX;
-    if (device == 0x7550 || strstr(name, "GFX1201") || strstr(name, "9070"))
+    if (device == 0x7550 || device == 0x7590 || strstr(name, "GFX1201") || strstr(name, "GFX1200") || strstr(name, "9070") || strstr(name, "9060"))
         return CITRON_GPU_RDNA4_9070;
     return CITRON_GPU_OTHER;
 }

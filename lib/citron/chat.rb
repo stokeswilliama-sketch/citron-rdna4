@@ -90,8 +90,7 @@ module Citron
 
     def checked(text)
       raise ArgumentError, 'expected text message content' unless text.is_a?(String)
-      raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
-      text
+      text.gsub(/<\|(im_start|im_end|endoftext)\|>/) { "<|#{$1}|\u200B>" }
     end
 
     def render_call(call)

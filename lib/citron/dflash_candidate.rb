@@ -42,7 +42,7 @@ module Citron
       result
     end
     def rx9070?(device)
-      device && device.fetch('deviceName','').match?(/\b(?:RX\s*9070|gfx1201)\b/i) &&
+      device && device.fetch('deviceName','').match?(/\b(?:RX\s*9070|RX\s*9060|gfx1201|gfx1200)\b/i) &&
         device.fetch('deviceType','').match?(/DISCRETE_GPU/i)
     end
     def select_gpu(devices, requested=nil)
