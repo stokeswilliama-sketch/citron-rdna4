@@ -63,7 +63,7 @@ module Citron
       args=['--experimental','--listen',"127.0.0.1:#{port}",'--model',model,'--gpu',gpu.to_s,
         '--context-size',context.to_s,'--prefill-batch','16384','--cache-sessions','1','--cache-ram','4096',
         '--reasoning','off','--alias','qwen4-35b-a3b-rdna4','--seed','42','--temperature','0',
-        '--top-k','20','--top-p','0.95','--min-p','0','--presence-penalty','0','--repetition-penalty','1']
+        '--top-k','20','--top-p','0.95','--min-p','0','--presence-penalty','0','--repetition-penalty','1.05']
       args+=['--draft',draft,'--dflash2-width',WIDTH.to_s,'--dflash2-confidence',CONFIDENCE.to_s,'--no-dflash2-adaptive'] if mode!='ordinary'
       args
     end
